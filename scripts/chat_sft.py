@@ -46,7 +46,7 @@ from nanochat.checkpoint_manager import load_model
 from nanochat.gpt import get_moe_layer_indices
 from nanochat.manager import MANAGER
 from nanochat.engine import Engine
-from scripts.chat_eval import run_chat_eval, compute_chatcore_metric, ALL_CHAT_EVAL_TASKS
+from scripts.chat_eval import run_chat_eval_suite, ALL_CHAT_EVAL_TASKS
 import torch.distributed as dist
 
 # TaskMixture shuffles the datasets at initialization
@@ -1010,24 +1010,15 @@ while True:
         orig_model.eval()
         engine = Engine(orig_model, tokenizer)
         chat_eval_step = loaded_checkpoint_step if args.eval_only else step
-        chat_eval_results = {}
-        with autocast_ctx:
-            for task_name in chat_eval_task_names:
-                acc = run_chat_eval(
-                    task_name,
-                    orig_model,
-                    tokenizer,
-                    engine,
-                    batch_size=args.chat_eval_batch_size,
-                    num_samples=args.chat_eval_num_samples,
-                    max_new_tokens=args.chat_eval_max_new_tokens,
-                    temperature=args.chat_eval_temperature,
-                    top_k=args.chat_eval_top_k,
-                    max_problems=args.chat_eval_max_problems,
-                )
-                chat_eval_results[task_name] = acc
-                print0(f"{task_name} accuracy: {100 * acc:.2f}%")
-        chatcore_metric_dict = compute_chatcore_metric(chat_eval_results)
+        chat_eval_results, chatcore_metric_dict = run_chat_eval_suite(
+            chat_eval_task_names, orig_model, tokenizer, engine, autocast_ctx,
+            batch_size=args.chat_eval_batch_size,
+            num_samples=args.chat_eval_num_samples,
+            max_new_tokens=args.chat_eval_max_new_tokens,
+            temperature=args.chat_eval_temperature,
+            top_k=args.chat_eval_top_k,
+            max_problems=args.chat_eval_max_problems,
+        )
         latest_chat_eval_results = dict(chat_eval_results)
         latest_chat_eval_results.update(chatcore_metric_dict)
         latest_chat_eval_step = chat_eval_step
@@ -1038,8 +1029,6 @@ while True:
         }
         for task_name, acc in chat_eval_results.items():
             wandb_log_data[f"chat_eval/{task_name}"] = acc
-        for metric_name, metric_value in chatcore_metric_dict.items():
-            print0(f"{metric_name}: {metric_value:.4f}")
         if "ChatCORE metric" in chatcore_metric_dict:
             wandb_log_data["chat_eval/ChatCORE"] = chatcore_metric_dict["ChatCORE metric"]
         if "ChatCORE metric (without SpellingBee)" in chatcore_metric_dict:

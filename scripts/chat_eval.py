@@ -192,6 +192,30 @@ def run_chat_eval(task_name, model, tokenizer, engine,
         raise ValueError(f"Unsupported task evaluation type: {task_object.eval_type}")
     return acc
 
+def run_chat_eval_suite(task_names, model, tokenizer, engine, autocast_ctx, *,
+                        accuracy_format="{name} accuracy: {value:.2%}",
+                        metric_format="{name}: {value:.4f}", **eval_kwargs):
+    results = {}
+
+    def evaluate(task_name):
+        acc = run_chat_eval(task_name, model, tokenizer, engine, **eval_kwargs)
+        results[task_name] = acc
+        print0(accuracy_format.format(name=task_name, value=acc))
+
+    with autocast_ctx:
+        for task_name in task_names:
+            if task_name != "IFEval":
+                evaluate(task_name)
+
+    metrics = compute_chatcore_metric(results)
+    for metric_name, metric_value in metrics.items():
+        print0(metric_format.format(name=metric_name, value=metric_value))
+
+    if "IFEval" in task_names:
+        with autocast_ctx:
+            evaluate("IFEval")
+    return results, metrics
+
 def save_chat_eval_results(args, results, chatcore_metric_dict):
     if get_dist_info()[1] != 0:
         return None
@@ -307,28 +331,20 @@ if __name__ == "__main__":
     # Get the tasks to evaluate on
     task_names = ALL_CHAT_EVAL_TASKS if args.task_name is None else args.task_name.split('|')
 
-    # Run all the task evaluations sequentially
-    results = {}
-    for task_name in task_names:
-        with autocast_ctx:
-            acc = run_chat_eval(
-                task_name,
-                model, tokenizer, engine,
-                batch_size=args.batch_size,
-                num_samples=args.num_samples,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                max_problems=args.max_problems,
-            )
-            results[task_name] = acc
-            print0(f"{task_name}, {acc:.6f}")
+    results, chatcore_metric_dict = run_chat_eval_suite(
+        task_names, model, tokenizer, engine, autocast_ctx,
+        accuracy_format="{name}, {value:.6f}",
+        metric_format="{name} accuracy: {value:.2%}",
+        batch_size=args.batch_size,
+        num_samples=args.num_samples,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        max_problems=args.max_problems,
+    )
 
     # Log to report
     from nanochat.report import get_report
-    chatcore_metric_dict = compute_chatcore_metric(results)
-    for metric_name, metric_value in chatcore_metric_dict.items():
-        print0(f"{metric_name} accuracy: {100*metric_value:.2f}%")
     save_chat_eval_results(args, results, chatcore_metric_dict)
     get_report().log(section="Chat evaluation " + args.source, data=[
         vars(args), # CLI args

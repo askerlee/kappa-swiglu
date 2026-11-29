@@ -173,6 +173,41 @@ def test_kappa_slope_l2_cli_and_training_loss(script_name):
         assert removed not in source
 
 
+def test_chat_eval_reports_chatcore_before_starting_ifeval():
+    from contextlib import nullcontext
+
+    from nanochat.chatcore import CHATCORE_TASKS, compute_chatcore_metric
+
+    script_path = ROOT / "scripts" / "chat_eval.py"
+    module = ast.parse(script_path.read_text(encoding="utf-8"))
+    function = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "run_chat_eval_suite")
+    events = []
+
+    def fake_eval(task_name, *args, **kwargs):
+        events.append(task_name)
+        return 0.5
+
+    namespace = {"run_chat_eval": fake_eval, "print0": events.append,
+                 "compute_chatcore_metric": compute_chatcore_metric}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(script_path), "exec"), namespace)
+    run_suite = namespace["run_chat_eval_suite"]
+
+    results, metrics = run_suite(["IFEval", *CHATCORE_TASKS], None, None, None, nullcontext())
+    assert results == dict.fromkeys([*CHATCORE_TASKS, "IFEval"], 0.5)
+    assert len(metrics) == 2
+    assert events[-4:] == [
+        *(f"{name}: {value:.4f}" for name, value in metrics.items()),
+        "IFEval",
+        "IFEval accuracy: 50.00%",
+    ]
+
+    events.clear()
+    results, metrics = run_suite(["IFEval"], None, None, None, nullcontext())
+    assert results == {"IFEval": 0.5}
+    assert metrics == {}
+    assert events == ["IFEval", "IFEval accuracy: 50.00%"]
+
+
 @pytest.mark.parametrize("rank,upload", [(0, True), (0, False), (1, True)])
 def test_chat_eval_csv_and_wandb_artifact(tmp_path, monkeypatch, rank, upload):
     script_path = ROOT / "scripts" / "chat_eval.py"
