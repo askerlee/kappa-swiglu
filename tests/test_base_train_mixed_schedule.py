@@ -350,22 +350,25 @@ def test_get_compile_rebuild_plan_rebuilds_before_resuming_training():
 
 
 @pytest.mark.parametrize("wg_optimizer", ["muon", "adamw"])
-def test_chat_sft_continuation_inherits_shape_without_changing_total_batch_size(wg_optimizer):
+@pytest.mark.parametrize("sft_device_batch_size", [None, 24])
+def test_chat_sft_continuation_sets_only_the_requested_batch_size(wg_optimizer, sft_device_batch_size):
     build_chat_sft_exec_argv = load_function_from_script("build_chat_sft_exec_argv")
 
     argv = build_chat_sft_exec_argv(
         "/usr/bin/python3",
         "d8-mixed",
         120,
-        24,
+        sft_device_batch_size,
         2048,
         "muonh",
         wg_optimizer=wg_optimizer,
     )
 
-    assert argv[-8:] == [
-        "--device-batch-size",
-        "24",
+    if sft_device_batch_size is None:
+        assert "--device-batch-size" not in argv
+    else:
+        assert argv[argv.index("--device-batch-size") + 1] == str(sft_device_batch_size)
+    assert argv[-6:] == [
         "--max-seq-len",
         "2048",
         "--matrix-optimizer",

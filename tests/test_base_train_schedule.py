@@ -302,6 +302,14 @@ def test_build_chat_sft_exec_argv_pins_final_checkpoint_and_splits_extra_args():
     ]
 
 
+def test_build_chat_sft_exec_argv_uses_sft_default_when_batch_size_is_unset():
+    build_chat_sft_exec_argv = load_function_from_script("build_chat_sft_exec_argv")
+
+    argv = build_chat_sft_exec_argv("/usr/bin/python3", "d8", 120, None, 2048)
+
+    assert "--device-batch-size" not in argv
+
+
 def test_pick_free_tcp_port_returns_valid_port_number():
     pick_free_tcp_port = load_function_from_script("pick_free_tcp_port")
 

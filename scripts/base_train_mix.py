@@ -180,11 +180,10 @@ def build_chat_sft_exec_argv(
         model_tag,
         "--model-step",
         str(model_step),
-        "--device-batch-size",
-        str(device_batch_size),
-        "--max-seq-len",
-        str(max_seq_len),
     ]
+    if device_batch_size is not None:
+        argv.extend(["--device-batch-size", str(device_batch_size)])
+    argv.extend(["--max-seq-len", str(max_seq_len)])
     if extra_args_text:
         argv.extend(shlex.split(extra_args_text))
     argv.extend(["--matrix-optimizer", matrix_optimizer])
@@ -406,6 +405,7 @@ parser.add_argument("--save-optimizer-state", type=str2bool, nargs='?', const=Tr
 parser.add_argument("--delete-old-ckpts", type=str2bool, nargs='?', const=True, default=True, help="after saving a checkpoint, delete all older checkpoints based on step number")
 parser.add_argument("--delete-old-ckpts-before-save", action="store_true", help="delete old checkpoints before saving the new checkpoint; keeps file-size validation by snapshotting the previous checkpoint sizes first")
 parser.add_argument("--continue-to-chat-sft", type=str2bool, nargs='?', const=True, default=True, help="after a successful mixed training run, exec scripts.chat_sft from the final checkpoint; when launched under torchrun, each existing worker continues in place with the same world size")
+parser.add_argument("--continue-to-chat-sft-device-batch-size", type=int, default=None, help="per-device batch size for the standalone chat SFT stage (default: use scripts.chat_sft's default)")
 # By default, enable using Tulu3 SFT mixture for chat SFT. Changing 1 to 0 disables it.
 parser.add_argument("--continue-to-chat-sft-args", type=str, default="--use-tulu3-sft-mixture 1", help="extra CLI args forwarded to scripts.chat_sft when --continue-to-chat-sft is set")
 # Output
@@ -2449,7 +2449,7 @@ if should_continue_to_chat_sft:
         sys.executable,
         output_dirname,
         step,
-        args.device_batch_size,
+        args.continue_to_chat_sft_device_batch_size,
         args.max_seq_len,
         args.matrix_optimizer,
         args.continue_to_chat_sft_args,
