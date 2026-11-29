@@ -55,16 +55,45 @@ def test_chat_hf_offline_before_task_imports(monkeypatch, script_name, run_as_ma
     assert "--hf-offline" in parser.format_help()
 
 
-def load_function_from_script(function_name):
+def load_function_from_script(function_name, **globals_overrides):
     source = CHAT_SFT.read_text(encoding="utf-8")
     module = ast.parse(source, filename=str(CHAT_SFT))
     for node in module.body:
         if isinstance(node, ast.FunctionDef) and node.name == function_name:
             function_module = ast.Module(body=[node], type_ignores=[])
-            namespace = {"torch": torch}
+            namespace = {"torch": torch, **globals_overrides}
             exec(compile(function_module, filename=str(CHAT_SFT), mode="exec"), namespace)
             return namespace[function_name]
     raise AssertionError(f"Function {function_name} not found in {CHAT_SFT}")
+
+
+@pytest.mark.parametrize("num_iterations, expected_steps", [(-1, 3), (4, 2), (1, 0)])
+@pytest.mark.parametrize("count_only", [False, True])
+def test_count_sft_optimizer_steps_matches_packed_loader_stop(num_iterations, expected_steps, count_only):
+    count_steps = load_function_from_script("count_sft_optimizer_steps")
+    build_loader = load_function_from_script(
+        "sft_data_generator_bos_bestfit",
+        rank_packing_buffer_size=2,
+        args=SimpleNamespace(max_seq_len=2, device_batch_size=2, num_iterations=num_iterations),
+        train_dataset=[None] * 11,
+        tokenizer=SimpleNamespace(
+            get_bos_token_id=lambda: 0,
+            render_conversation=lambda conversation, max_tokens: ([0, 1, 2], [0, 1, 1]),
+        ),
+        ddp_rank=0,
+        ddp_world_size=1,
+        device_type="cpu",
+        device=torch.device("cpu"),
+        last_step=False,
+    )
+
+    steps = count_steps(
+        build_loader("train", count_only=count_only),
+        grad_accum_steps=2,
+        should_stop=lambda: build_loader.__globals__["last_step"],
+    )
+
+    assert steps == expected_steps
 
 
 def test_kappa_phase_is_set_before_optimizer_setup():

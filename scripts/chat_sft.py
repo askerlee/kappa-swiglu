@@ -170,7 +170,9 @@ parser.add_argument("--chat-eval-num-samples", type=int, default=1, help="number
 parser.add_argument("--chat-eval-top-k", type=int, default=50, help="top-k for generative chat eval")
 parser.add_argument("--chat-eval-batch-size", type=int, default=8, help="batch size for categorical chat eval")
 parser.add_argument("--chat-eval-max-problems", type=int, default=None, help="max problems per chat eval task")
-parser.add_argument("--eval-only", action="store_true", help="load the checkpoint, run evaluation, and exit without training")
+run_mode = parser.add_mutually_exclusive_group()
+run_mode.add_argument("--eval-only", action="store_true", help="load the checkpoint, run evaluation, and exit without training")
+run_mode.add_argument("--count-steps-only", action="store_true", help="pack the training data and count optimizer steps without training or evaluation")
 # Output
 parser.add_argument("--dry-run", action="store_true", help="log to wandb but skip checkpoints/report")
 parser.add_argument("--wandb-api-key-file", type=str, default=None, help="Weights & Biases API key file (optional). If provided, sets WANDB_API_KEY for this run")
@@ -237,11 +239,11 @@ synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 
 # wandb logging init
-if args.wandb_api_key_file:
+if args.wandb_api_key_file and not args.count_steps_only:
     with open(args.wandb_api_key_file, "r") as f:
         os.environ["WANDB_API_KEY"] = f.read().strip()
 
-use_dummy_wandb = args.model_tag is None or not master_process
+use_dummy_wandb = args.count_steps_only or args.model_tag is None or not master_process
 ckpt_prefix2 = args.model_tag
 if args.model_step != -1:
     mat = re.search(r"(\d+)$", str(args.model_step).rstrip('/'))
@@ -407,7 +409,8 @@ print0(
     f"(default={parameter_dtype}, embeddings={embedding_dtype})"
 )
 orig_model = model
-model = torch.compile(model, dynamic=False)
+if not args.count_steps_only:
+    model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 moe_layer_indices = get_moe_layer_indices(model.config)
     
@@ -434,7 +437,7 @@ print0(
     f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps} "
     f"(last device batch size: {last_device_batch_size})"
 )
-token_bytes = get_token_bytes(device=device)
+token_bytes = None if args.count_steps_only else get_token_bytes(device=device)
 
 # Weight decay is tuned at d12 and its scaling seems to be \propto 1/channels^2
 # (or equivalently, \propto 1/depth^2 due to constant aspect ratio)
@@ -445,7 +448,7 @@ if depth != 12:
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # After setup_optimizer(), one shouldn't change grad scale settings.
 optimizer = None
-if not args.eval_only:
+if not args.eval_only and not args.count_steps_only:
     optimizer = model.setup_optimizer(
         unembedding_lr=args.unembedding_lr,
         embedding_lr=args.embedding_lr,
@@ -517,11 +520,6 @@ for repeat_idx in range(args.train_mixture_repeats):
         ), # extra direct-answer supervision for spelling/counting over fresh seeds each repeat
     ])
 train_dataset = TaskMixture(train_tasks)
-val_dataset = TaskMixture([
-    SmolTalk(split="test"), # 24K rows in test set
-    MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
-    GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
-]) # total: 24K + 14K + 1.32K ~= 39K rows
 # DataLoader is defined here, it emits inputs, targets : 2D tensors of shape (device_batch_size, max_seq_len)
 # A big problem is that we don't know the final num_iterations in advance. So we create
 # these two global variables and update them from within the data generator.
@@ -547,7 +545,7 @@ print0(
     f"({rank_packing_buffer_size} on rank 0)"
 )
 
-def sft_data_generator_bos_bestfit(split, buffer_size=rank_packing_buffer_size):
+def sft_data_generator_bos_bestfit(split, buffer_size=rank_packing_buffer_size, *, count_only=False):
     """
     BOS-aligned dataloader for SFT with bestfit-pad packing.
 
@@ -659,6 +657,11 @@ def sft_data_generator_bos_bestfit(split, buffer_size=rank_packing_buffer_size):
             if consumed + skipped_conversations >= dataset_size:
                 last_step = True
 
+        if count_only:
+            if any(any(mask[1:]) for mask in row_masks):
+                yield None
+            continue
+
         # Build tensors
         use_cuda = device_type == "cuda"
         batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
@@ -678,7 +681,41 @@ def sft_data_generator_bos_bestfit(split, buffer_size=rank_packing_buffer_size):
 
         yield inputs, targets, valid_token_mask
 
-train_loader = sft_data_generator_bos_bestfit("train")
+def sync_sft_last_step(local_last_step, ddp, device):
+    if not ddp:
+        return local_last_step
+    last_step_tensor = torch.tensor(local_last_step, dtype=torch.int32, device=device)
+    dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
+    return bool(last_step_tensor.item())
+
+
+def count_sft_optimizer_steps(train_loader, grad_accum_steps, should_stop):
+    if grad_accum_steps < 1:
+        raise ValueError("Gradient accumulation must use at least one microbatch")
+    next(train_loader)
+    steps = 0
+    while not should_stop():
+        for _ in range(grad_accum_steps):
+            next(train_loader)
+        steps += 1
+    return steps
+
+
+train_loader = sft_data_generator_bos_bestfit("train", count_only=args.count_steps_only)
+if args.count_steps_only:
+    print0(f"Packing training data to count SFT steps (world size: {ddp_world_size})...")
+    steps = count_sft_optimizer_steps(
+        train_loader, grad_accum_steps, lambda: sync_sft_last_step(last_step, ddp, device)
+    )
+    print0(f"Total SFT optimizer steps: {steps:,}")
+    compute_cleanup()
+    sys.exit(0)
+
+val_dataset = TaskMixture([
+    SmolTalk(split="test"), # 24K rows in test set
+    MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
+    GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
+]) # total: 24K + 14K + 1.32K ~= 39K rows
 build_val_loader = lambda: sft_data_generator_bos_bestfit("val")
 progress = 0 # will go from 0 to 1 over the course of the epoch
 chat_eval_task_names = ALL_CHAT_EVAL_TASKS if args.chat_eval_task_name is None else args.chat_eval_task_name.split('|')
@@ -911,10 +948,7 @@ while True:
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
-    if ddp:
-        last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
-        dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
-        last_step = bool(last_step_tensor.item())
+    last_step = sync_sft_last_step(last_step, ddp, device)
 
     kappa_bias_schedule_total_iterations = get_kappa_bias_schedule_total_iterations(
         step,
