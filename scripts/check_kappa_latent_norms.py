@@ -3,6 +3,7 @@
 Run with the same checkpoint and validation data used for base evaluation:
     python -m scripts.check_kappa_latent_norms --model-tag d24 --eval-tokens 65536
     torchrun --nproc_per_node=8 -m scripts.check_kappa_latent_norms --model-tag d24
+    python -m scripts.check_kappa_latent_norms --compare-json baseline.json kappa.json
 
 CV (population std / mean) measures relative norm spread; smaller is more uniform.
 Local pairs hold each layer's input and routing fixed. Full-model pairs also
@@ -12,8 +13,11 @@ inference ablation of one trained checkpoint, not a comparison of training runs.
 Non-kappa layers are included. Checkpoints without kappa run one baseline pass.
 By default, input/output refer to the MLP boundaries. --norm-location swiglu
 measures input [gate_proj(x), up_proj(x)] and output activation(gate) * up,
-before the down-projection. When configured, RMSNorm is applied to the
-activated gate before multiplication. The input norm combines both branches.
+before the down-projection, and records an exact multiplicative gain
+decomposition into Case 1 (sparsity/peakiness), Case 2 (positive-gate retention
+and gate-up alignment), and Case 3 (branch balance). When configured, RMSNorm
+is applied to the activated gate before multiplication. The input norm combines
+both branches.
 The checkpoint's unweighted zero-sum kappa penalties are computed once,
 independently of the evaluation data and whether training used the penalty.
 """
@@ -84,6 +88,17 @@ class ScalarStats:
         )
 
 
+SWIGLU_DECOMPOSITION_METRICS = (
+    "gate_peakiness",
+    "up_peakiness",
+    "gate_retention",
+    "gate_pos_energy",
+    "gate_up_align",
+    "branch_balance",
+    "gate_up_ratio",
+)
+
+
 class LatentNormProbe:
     def __init__(self, per_expert=False, norm_location="mlp"):
         if norm_location not in {"mlp", "swiglu"}:
@@ -97,9 +112,23 @@ class LatentNormProbe:
         self.activations = {}
         self.patched_methods = []
 
-    def capture_projection(self, owner, branch, output):
+    def capture_gate_stats(self, owner, gate_raw):
         values = self.activations.setdefault(owner, {})
-        values[branch] = output.detach().float().square().sum(dim=-1)
+        gate_f = gate_raw.detach().float()
+        values["gate_l2_sq"] = gate_f.square().sum(dim=-1)
+        values["gate_pos_l2_sq"] = gate_f.clamp_min(0).square().sum(dim=-1)
+
+    def capture_up_stats(self, owner, up):
+        values = self.activations.setdefault(owner, {})
+        up_sq = up.detach().float().square()
+        values["up_l2_sq"] = up_sq.sum(dim=-1)
+        values["up_l4_4"] = up_sq.square().sum(dim=-1)
+
+    def capture_activated_gate_stats(self, owner, activated_gate):
+        values = self.activations.setdefault(owner, {})
+        act_sq = activated_gate.detach().float().square()
+        values["act_l2_sq"] = act_sq.sum(dim=-1)
+        values["act_l4_4"] = act_sq.square().sum(dim=-1)
 
     def install_swiglu_capture(self, module):
         if isinstance(module, Qwen3MLPExperts):
@@ -112,17 +141,38 @@ class LatentNormProbe:
 
                 def capture(current, gate_raw, *args, original=original, **kwargs):
                     activated = original(gate_raw, *args, **kwargs)
-                    self.capture_projection(current, "gate", gate_raw)
+                    self.capture_gate_stats(current, gate_raw)
                     self.activations[current]["activated_gate"] = activated.detach()
                     return activated
 
                 setattr(module, method_name, MethodType(capture, module))
         else:
             def gate_hook(current, args, output):
-                self.capture_projection(module, "gate", output)
+                gate_raw = output.detach()
+                self.capture_gate_stats(module, gate_raw)
+                if module.kappa_swiglu_enabled:
+                    kappa_slot = module.kappa_phase if module.separate_base_sft_kappa else 0
+                    if module.training:
+                        slope_scales = module._compute_kappa_slope_scales(
+                            module._materialize_kappa_bias(kappa_slot)
+                        )
+                    else:
+                        slope_scales = module._materialize_kappa_slope_scales_for_eval(
+                            gate_raw.dtype,
+                            gate_raw.device,
+                            kappa_slot,
+                        )
+                    activated = gate_raw * torch.sigmoid(
+                        gate_raw * slope_scales.to(dtype=gate_raw.dtype)
+                    )
+                else:
+                    activated = module.act_fn(gate_raw)
+                if module.swiglu_norm_output:
+                    activated = norm(activated)
+                self.capture_activated_gate_stats(module, activated)
 
             def up_hook(current, args, output):
-                self.capture_projection(module, "up", output)
+                self.capture_up_stats(module, output)
 
             def product_hook(current, args):
                 self.activations.setdefault(module, {})["product"] = args[0].detach()
@@ -133,22 +183,53 @@ class LatentNormProbe:
 
     def measurement(self, module, inputs, output):
         if self.norm_location == "mlp":
-            return inputs.float().norm(dim=-1), output
+            return inputs.float().norm(dim=-1), output, {}
         values = self.activations.pop(module)
         if isinstance(module, Qwen3MLPExperts):
             up = torch.bmm(inputs, module.c_fc)
-            values["up"] = up.float().square().sum(dim=-1)
+            up_sq = up.detach().float().square()
+            values["up_l2_sq"] = up_sq.sum(dim=-1)
+            values["up_l4_4"] = up_sq.square().sum(dim=-1)
             activated_gate = values["activated_gate"]
             if module.swiglu_norm_output:
                 activated_gate = norm(activated_gate)
+            act_sq = activated_gate.detach().float().square()
+            values["act_l2_sq"] = act_sq.sum(dim=-1)
+            values["act_l4_4"] = act_sq.square().sum(dim=-1)
             output = activated_gate * up
         else:
             output = values["product"]
-        return (values["gate"] + values["up"]).sqrt(), output
+        input_l2_sq = values["gate_l2_sq"] + values["up_l2_sq"]
+        return input_l2_sq.sqrt(), output, values
 
     def observe(self, name, metric, values):
         key = f"{name}/{metric}"
         self.stats.setdefault(key, ScalarStats()).observe(values)
+
+    def observe_swiglu_decomposition(self, group, group_mask, output_norm, extras):
+        gate_l2_sq = extras["gate_l2_sq"]
+        gate_pos_l2_sq = extras["gate_pos_l2_sq"]
+        act_l2_sq = extras["act_l2_sq"]
+        act_l4_4 = extras["act_l4_4"]
+        up_l2_sq = extras["up_l2_sq"]
+        up_l4_4 = extras["up_l4_4"]
+        output_l2_sq = output_norm.square()
+
+        nz_gate = group_mask & (gate_l2_sq > 0)
+        nz_act = group_mask & (act_l2_sq > 0)
+        nz_up = group_mask & (up_l2_sq > 0)
+        nz_input = group_mask & ((gate_l2_sq + up_l2_sq) > 0)
+        nz_align = group_mask & (act_l4_4 > 0) & (up_l4_4 > 0)
+
+        self.observe(group, f"{self.mode}/gate_peakiness", act_l4_4[nz_act].pow(0.25) / act_l2_sq[nz_act].sqrt())
+        self.observe(group, f"{self.mode}/up_peakiness", up_l4_4[nz_up].pow(0.25) / up_l2_sq[nz_up].sqrt())
+        self.observe(group, f"{self.mode}/gate_retention", (act_l2_sq[nz_gate] / gate_l2_sq[nz_gate]).sqrt())
+        self.observe(group, f"{self.mode}/gate_pos_energy", gate_pos_l2_sq[nz_gate] / gate_l2_sq[nz_gate])
+        align = (output_l2_sq[nz_align] / (act_l4_4[nz_align] * up_l4_4[nz_align]).sqrt()).clamp(0.0, 1.0)
+        self.observe(group, f"{self.mode}/gate_up_align", align)
+        balance = (2.0 * (gate_l2_sq[nz_input] * up_l2_sq[nz_input]).sqrt() / (gate_l2_sq[nz_input] + up_l2_sq[nz_input])).clamp(0.0, 1.0)
+        self.observe(group, f"{self.mode}/branch_balance", balance)
+        self.observe(group, f"{self.mode}/gate_up_ratio", (gate_l2_sq[nz_up] / up_l2_sq[nz_up]).sqrt())
 
     @torch.inference_mode()
     def hook(self, name, module, args, kwargs, output):
@@ -161,7 +242,7 @@ class LatentNormProbe:
                 raise RuntimeError("Expert validity mask is required to exclude dispatch padding")
             mask = torch.ones(inputs.shape[:-1], dtype=torch.bool, device=inputs.device)
         mask = torch.broadcast_to(mask.bool(), inputs.shape[:-1])
-        input_norm, output = self.measurement(module, inputs, output)
+        input_norm, output, extras = self.measurement(module, inputs, output)
         output_norm = output.float().norm(dim=-1)
         groups = [(name, mask)]
         if is_expert and self.per_expert:
@@ -175,13 +256,15 @@ class LatentNormProbe:
             self.observe(group, f"{self.mode}/output_norm", output_norm[group_mask])
             nonzero_input = group_mask & (input_norm > 0)
             self.observe(group, f"{self.mode}/gain", output_norm[nonzero_input] / input_norm[nonzero_input])
+            if extras:
+                self.observe_swiglu_decomposition(group, group_mask, output_norm, extras)
         if self.mode != "enabled" or not module.kappa_swiglu_enabled:
             return
         previous = module.kappa_swiglu_enabled
         try:
             module.set_kappa_swiglu_enabled(False)
             baseline = module.forward(*args, **kwargs)
-            _, baseline = self.measurement(module, inputs, baseline)
+            _, baseline, _ = self.measurement(module, inputs, baseline)
         finally:
             module.set_kappa_swiglu_enabled(previous)
         baseline_norm = baseline.float().norm(dim=-1)
@@ -332,6 +415,185 @@ def print_comparisons(names, summaries, expert_summaries=None, norm_location="ml
     print0("A mean-norm change alone is rescaling, not uniformization (CV is scale invariant).")
     print0("Cosine below 1 means kappa also changes direction, not just output norm.")
     print0("These diagnostics cannot establish that norm uniformization is kappa's only role.")
+    if norm_location == "swiglu":
+        print_swiglu_decomposition(names, summaries, expert_summaries)
+
+
+def print_swiglu_decomposition(names, summaries, expert_summaries=None):
+    expert_summaries = expert_summaries or {}
+
+    def format_metric(layer, mode, metric):
+        key = f"{layer}/{mode}/{metric}"
+        if key in expert_summaries:
+            stats = expert_summaries[key]["mean"]
+            return f"{format_number(stats['mean'])} +/- {format_number(stats['std'])}"
+        return format_number(summaries[key]["mean"])
+
+    print0(
+        "SwiGLU gain decomposition: gain = 0.5 * input_norm * branch_balance * gate_retention "
+        "* gate_peakiness * up_peakiness * sqrt(gate_up_align)"
+    )
+    print0("  Case 1 (sparsity/peakiness): gate_peak=||a||_4/||a||_2, up_peak=||u||_4/||u||_2")
+    print0(
+        "  Case 2 (positive gate & alignment): gate_ret=||a||_2/||g||_2, "
+        "gate_pos=||g_+||_2^2/||g||_2^2, align=cos(a^2, u^2)"
+    )
+    print0("  Case 3 (branch balance): balance=2||g||||u||/(||g||^2+||u||^2), g/u=||g||_2/||u||_2")
+    print0("Layer | mode | gate_peak | up_peak | gate_ret | gate_pos | align | balance | g/u")
+    for name in names:
+        modes = ("baseline",) if f"{name}/baseline/gate_peakiness" in summaries else ("disabled", "enabled")
+        for mode in modes:
+            cols = [format_metric(name, mode, metric) for metric in SWIGLU_DECOMPOSITION_METRICS]
+            print0(f"{name} | {mode} | {' | '.join(cols)}")
+
+
+def _report_layer_names(report):
+    return [
+        name for name in report.get("layer_kappa_enabled", {})
+        if ".expert" not in name
+    ]
+
+
+def _report_metric_mean(report, layer, mode, metric):
+    key = f"{layer}/{mode}/{metric}"
+    expert_summary = report.get("expert_summary") or {}
+    if key in expert_summary:
+        return expert_summary[key]["mean"]["mean"]
+    return report["statistics"][key]["mean"]
+
+
+def _resolve_compare_mode(report, explicit_mode):
+    modes = report.get("modes") or []
+    if explicit_mode is not None:
+        if explicit_mode not in modes:
+            raise ValueError(f"Mode {explicit_mode!r} not in report modes {modes!r}")
+        return explicit_mode
+    return "baseline" if "baseline" in modes else modes[0]
+
+
+def _pct_change(ratio):
+    return None if ratio is None else 100.0 * (ratio - 1.0)
+
+
+def _safe_ratio(num, den):
+    if num is None or den is None or num <= 0 or den <= 0:
+        return None
+    return num / den
+
+
+def compare_swiglu_reports(baseline_report, target_report, mode_a=None, mode_b=None):
+    for label, report in (("baseline", baseline_report), ("target", target_report)):
+        if report.get("norm_location") != "swiglu":
+            raise ValueError(f"{label} report must have norm_location='swiglu', got {report.get('norm_location')!r}")
+    resolved_a = _resolve_compare_mode(baseline_report, mode_a)
+    resolved_b = _resolve_compare_mode(target_report, mode_b)
+    target_layers = set(_report_layer_names(target_report))
+    layers = [layer for layer in _report_layer_names(baseline_report) if layer in target_layers]
+    if not layers:
+        raise ValueError("No shared layers found between baseline and target reports")
+
+    rows = []
+    for layer in layers:
+        def ratio(metric):
+            return _safe_ratio(
+                _report_metric_mean(target_report, layer, resolved_b, metric),
+                _report_metric_mean(baseline_report, layer, resolved_a, metric),
+            )
+
+        r_input = ratio("input_norm")
+        r_output = ratio("output_norm")
+        r_gain = ratio("gain")
+        r_gate_peak = ratio("gate_peakiness")
+        r_up_peak = ratio("up_peakiness")
+        r_gate_ret = ratio("gate_retention")
+        r_gate_pos = ratio("gate_pos_energy")
+        r_align = ratio("gate_up_align")
+        r_balance = ratio("branch_balance")
+        r_gu_ratio = ratio("gate_up_ratio")
+
+        case1_ratio = None if (r_gate_peak is None or r_up_peak is None) else r_gate_peak * r_up_peak
+        case2_ratio = None if (r_gate_ret is None or r_align is None) else r_gate_ret * math.sqrt(r_align)
+        case3_ratio = r_balance
+        struct_ratio = None if (r_gain is None or r_input is None) else r_gain / r_input
+
+        dominant = "n/a"
+        dominant_share = None
+        if None not in (struct_ratio, case1_ratio, case2_ratio, case3_ratio):
+            struct_log = math.log(struct_ratio)
+            contribs = {
+                "case1": math.log(case1_ratio),
+                "case2": math.log(case2_ratio),
+                "case3": math.log(case3_ratio),
+            }
+            if abs(struct_log) < 1e-4:
+                dominant = "none"
+            else:
+                direction = 1.0 if struct_log > 0 else -1.0
+                aligned = {name: direction * value for name, value in contribs.items()}
+                pos_total = sum(max(0.0, value) for value in aligned.values())
+                best_case, best_value = max(aligned.items(), key=lambda item: item[1])
+                if pos_total <= 0 or best_value <= 0:
+                    dominant = "residual"
+                else:
+                    dominant = best_case
+                    dominant_share = 100.0 * best_value / pos_total
+
+        rows.append(dict(
+            layer=layer,
+            input_pct=_pct_change(r_input),
+            output_pct=_pct_change(r_output),
+            gain_pct=_pct_change(r_gain),
+            struct_pct=_pct_change(struct_ratio),
+            case1_pct=_pct_change(case1_ratio),
+            gate_peak_pct=_pct_change(r_gate_peak),
+            up_peak_pct=_pct_change(r_up_peak),
+            case2_pct=_pct_change(case2_ratio),
+            gate_ret_pct=_pct_change(r_gate_ret),
+            gate_pos_pct=_pct_change(r_gate_pos),
+            align_sqrt_pct=None if r_align is None else _pct_change(math.sqrt(r_align)),
+            case3_pct=_pct_change(case3_ratio),
+            gu_ratio_pct=_pct_change(r_gu_ratio),
+            dominant=dominant,
+            dominant_share=dominant_share,
+        ))
+    return dict(mode_a=resolved_a, mode_b=resolved_b, layers=rows)
+
+
+def print_swiglu_report_comparison(comparison):
+    def fmt_pct(value):
+        return "n/a" if value is None else f"{value:+.2f}%"
+
+    print0(f"SwiGLU checkpoint comparison ({comparison['mode_a']} -> {comparison['mode_b']}):")
+    print0(
+        "  struct% = gain%/input% (structural gain change beyond input_norm scaling) ~= "
+        "case1 (gate_peak * up_peak) * case2 (gate_ret * sqrt(align)) * case3 (balance)"
+    )
+    print0(
+        "Layer | input% | gain% | struct% | case1% (g_pk/u_pk) | "
+        "case2% (ret/sqrt_aln; pos) | case3% (bal; g/u) | dominant"
+    )
+    case_counts = {"case1": 0, "case2": 0, "case3": 0}
+    for row in comparison["layers"]:
+        if row["dominant"] in case_counts:
+            case_counts[row["dominant"]] += 1
+        dom = (
+            f"{row['dominant']} ({row['dominant_share']:.0f}%)"
+            if row["dominant_share"] is not None else row["dominant"]
+        )
+        print0(
+            f"{row['layer']} | {fmt_pct(row['input_pct'])} | {fmt_pct(row['gain_pct'])} | "
+            f"{fmt_pct(row['struct_pct'])} | "
+            f"{fmt_pct(row['case1_pct'])} ({fmt_pct(row['gate_peak_pct'])}/{fmt_pct(row['up_peak_pct'])}) | "
+            f"{fmt_pct(row['case2_pct'])} ({fmt_pct(row['gate_ret_pct'])}/{fmt_pct(row['align_sqrt_pct'])}; "
+            f"{fmt_pct(row['gate_pos_pct'])}) | "
+            f"{fmt_pct(row['case3_pct'])} ({fmt_pct(row['gu_ratio_pct'])}) | {dom}"
+        )
+    print0(
+        "Dominant case counts across layers: "
+        f"case1 (peakiness)={case_counts['case1']}, "
+        f"case2 (gate/alignment)={case_counts['case2']}, "
+        f"case3 (branch balance)={case_counts['case3']}"
+    )
 
 
 def parse_args():
@@ -347,8 +609,10 @@ def parse_args():
     parser.add_argument("--norm-location", choices=["mlp", "swiglu"], default="mlp", help="measure MLP boundaries (default) or concatenated gate/up inputs and gated-product output of SwiGLU")
     parser.add_argument("--per-expert", action="store_true", help="retain individual expert statistics in JSON; console always summarizes each layer")
     parser.add_argument("--output", type=Path, default=None, help="write full statistics as JSON on rank 0")
+    parser.add_argument("--compare-json", nargs=2, type=Path, metavar=("BASELINE_JSON", "TARGET_JSON"), default=None, help="compare two saved --norm-location swiglu JSON reports and attribute structural gain changes to case 1/2/3")
+    parser.add_argument("--compare-modes", nargs=2, metavar=("MODE_A", "MODE_B"), default=None, help="modes to compare for --compare-json (default: baseline if present else enabled)")
     args = parser.parse_args()
-    if args.eval_tokens <= 0 or args.device_batch_size <= 0:
+    if args.compare_json is None and (args.eval_tokens <= 0 or args.device_batch_size <= 0):
         parser.error("--eval-tokens and --device-batch-size must be positive")
     return args
 
@@ -383,6 +647,20 @@ def summarize_zerosum_kappa_loss(model):
 
 def main():
     args = parse_args()
+    compare_json = getattr(args, "compare_json", None)
+    if compare_json is not None:
+        baseline_path, target_path = compare_json
+        baseline_report = json.loads(baseline_path.read_text())
+        target_report = json.loads(target_path.read_text())
+        compare_modes = getattr(args, "compare_modes", None)
+        mode_a, mode_b = compare_modes if compare_modes is not None else (None, None)
+        comparison = compare_swiglu_reports(baseline_report, target_report, mode_a=mode_a, mode_b=mode_b)
+        print_swiglu_report_comparison(comparison)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(comparison, indent=2, allow_nan=False) + "\n")
+            print0(f"Wrote {args.output}")
+        return
     device_type = args.device_type or autodetect_device_type()
     _, rank, _, world_size, device = compute_init(device_type)
     probe = LatentNormProbe(per_expert=True, norm_location=args.norm_location)

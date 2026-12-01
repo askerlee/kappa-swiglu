@@ -416,3 +416,137 @@ def test_swiglu_mode_rejects_bilinear_experts():
     with pytest.raises(ValueError, match="bilinear_mlp_moe"):
         probe.install(torch.nn.Sequential(experts))
     probe.remove()
+
+
+@pytest.mark.parametrize("normalize_output", [False, True])
+def test_swiglu_decomposition_matches_exact_identity_dense_and_experts(normalize_output):
+    torch.manual_seed(0)
+    dense = Qwen3MLP(SimpleNamespace(
+        n_embd=4, use_kappa_swiglu=True, constant_kappa_bias_dense_layers=True,
+        kappa_input_constant=1.0, swiglu_norm_output=normalize_output,
+    ), layer_idx=0).eval()
+    with torch.no_grad():
+        dense.kappa_bias.fill_(0.4)
+    x_dense = torch.randn(1, 1, 4)
+    probe = LatentNormProbe(norm_location="swiglu")
+    probe.mode = "enabled"
+    with torch.inference_mode():
+        probe.install(torch.nn.Sequential(dense))
+        try:
+            dense(x_dense)
+        finally:
+            probe.remove()
+    s = probe.summaries()
+    reconstructed_gain = (
+        0.5
+        * s["0/enabled/input_norm"]["mean"]
+        * s["0/enabled/branch_balance"]["mean"]
+        * s["0/enabled/gate_retention"]["mean"]
+        * s["0/enabled/gate_peakiness"]["mean"]
+        * s["0/enabled/up_peakiness"]["mean"]
+        * math.sqrt(s["0/enabled/gate_up_align"]["mean"])
+    )
+    assert reconstructed_gain == pytest.approx(s["0/enabled/gain"]["mean"], rel=1e-5)
+    assert 0.0 <= s["0/enabled/gate_pos_energy"]["mean"] <= 1.0
+    assert 0.0 <= s["0/enabled/gate_up_align"]["mean"] <= 1.0
+    assert 0.0 <= s["0/enabled/branch_balance"]["mean"] <= 1.0
+
+    experts = Qwen3MLPExperts(GPTConfig(
+        n_embd=4, n_exp=2, use_kappa_swiglu=True, kappa_input="top_logits",
+        swiglu_norm_output=normalize_output,
+    ), layer_idx=0).eval()
+    with torch.no_grad():
+        for p in experts.parameters():
+            p.uniform_(-0.3, 0.3)
+    x_exp = torch.randn(2, 1, 4)
+    scores = torch.randn(2, 1)
+    mask = torch.tensor([[True], [False]])
+    probe_exp = LatentNormProbe(per_expert=True, norm_location="swiglu")
+    probe_exp.mode = "enabled"
+    with torch.inference_mode():
+        probe_exp.install(torch.nn.Sequential(experts))
+        try:
+            experts(x_exp, selected_gate_scores=scores, valid_score_mask=mask)
+        finally:
+            probe_exp.remove()
+    se = probe_exp.summaries()
+    reconstructed_exp_gain = (
+        0.5
+        * se["0.expert0/enabled/input_norm"]["mean"]
+        * se["0.expert0/enabled/branch_balance"]["mean"]
+        * se["0.expert0/enabled/gate_retention"]["mean"]
+        * se["0.expert0/enabled/gate_peakiness"]["mean"]
+        * se["0.expert0/enabled/up_peakiness"]["mean"]
+        * math.sqrt(se["0.expert0/enabled/gate_up_align"]["mean"])
+    )
+    assert reconstructed_exp_gain == pytest.approx(se["0.expert0/enabled/gain"]["mean"], rel=1e-5)
+
+
+def test_compare_swiglu_reports_identifies_case1_case2_case3(tmp_path, monkeypatch, capsys):
+    def make_layer_stats(input_norm, gate_peak, up_peak, gate_ret, gate_pos, align, balance, gu_ratio):
+        gain = 0.5 * input_norm * balance * gate_ret * gate_peak * up_peak * math.sqrt(align)
+        output_norm = gain * input_norm
+        return {
+            "input_norm": {"mean": input_norm},
+            "output_norm": {"mean": output_norm},
+            "gain": {"mean": gain},
+            "gate_peakiness": {"mean": gate_peak},
+            "up_peakiness": {"mean": up_peak},
+            "gate_retention": {"mean": gate_ret},
+            "gate_pos_energy": {"mean": gate_pos},
+            "gate_up_align": {"mean": align},
+            "branch_balance": {"mean": balance},
+            "gate_up_ratio": {"mean": gu_ratio},
+        }
+
+    base_vals = (80.0, 0.20, 0.20, 0.60, 0.50, 0.25, 0.85, 0.55)
+    layers_base = {
+        "layer_case1": make_layer_stats(*base_vals),
+        "layer_case2": make_layer_stats(*base_vals),
+        "layer_case3": make_layer_stats(*base_vals),
+    }
+    layers_target = {
+        # Case 1: smaller input, higher gate_peakiness & up_peakiness
+        "layer_case1": make_layer_stats(78.0, 0.24, 0.22, 0.60, 0.50, 0.25, 0.85, 0.55),
+        # Case 2: smaller input, higher gate_retention & alignment
+        "layer_case2": make_layer_stats(78.0, 0.20, 0.20, 0.66, 0.60, 0.36, 0.85, 0.55),
+        # Case 3: smaller input, higher branch_balance
+        "layer_case3": make_layer_stats(78.0, 0.20, 0.20, 0.60, 0.50, 0.25, 0.98, 0.85),
+    }
+
+    def build_report(mode, layer_map):
+        stats = {}
+        for layer, metrics in layer_map.items():
+            for metric, val in metrics.items():
+                stats[f"{layer}/{mode}/{metric}"] = val
+        return {
+            "norm_location": "swiglu",
+            "modes": [mode],
+            "layer_kappa_enabled": {layer: (mode != "baseline") for layer in layer_map},
+            "statistics": stats,
+            "expert_summary": {},
+        }
+
+    base_path = tmp_path / "base.json"
+    target_path = tmp_path / "kappa.json"
+    out_path = tmp_path / "cmp.json"
+    base_path.write_text(json.dumps(build_report("baseline", layers_base)))
+    target_path.write_text(json.dumps(build_report("enabled", layers_target)))
+
+    args = SimpleNamespace(
+        compare_json=[base_path, target_path],
+        compare_modes=None,
+        output=out_path,
+    )
+    monkeypatch.setattr(check_kappa_latent_norms, "parse_args", lambda: args)
+    check_kappa_latent_norms.main()
+
+    cmp_data = json.loads(out_path.read_text())
+    by_layer = {row["layer"]: row for row in cmp_data["layers"]}
+    assert by_layer["layer_case1"]["dominant"] == "case1"
+    assert by_layer["layer_case2"]["dominant"] == "case2"
+    assert by_layer["layer_case3"]["dominant"] == "case3"
+    out = capsys.readouterr().out
+    assert "case1 (100%)" in out
+    assert "case2 (100%)" in out
+    assert "case3 (100%)" in out
