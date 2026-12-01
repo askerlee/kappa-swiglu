@@ -613,7 +613,9 @@ def test_logit_calibration_probe_matches_exact_gpt_logits_and_ignores_masked_tar
             probe.remove()
 
     summaries = probe.summaries()
-    cal = check_kappa_latent_norms.summarize_logit_calibration(summaries, ("baseline",), temps)["baseline"]
+    cal = check_kappa_latent_norms.summarize_logit_calibration(
+        summaries, ("baseline",), temps, logit_probe=logit_probe
+    )["baseline"]
     assert cal["logit_std"] == pytest.approx(expected_std, rel=1e-5)
     assert cal["entropy"] == pytest.approx(expected_entropy, rel=1e-5)
     assert cal["top1_prob"] == pytest.approx(expected_top1, rel=1e-5)
@@ -623,6 +625,12 @@ def test_logit_calibration_probe_matches_exact_gpt_logits_and_ignores_masked_tar
         assert cal["nll_by_temp"][t_str] == pytest.approx(expected_val, rel=1e-5)
     assert cal["best_grid_nll"] == pytest.approx(min(expected_nlls.values()), rel=1e-5)
     assert cal["optimal_nll"] <= cal["best_grid_nll"] + 1e-12
+    assert cal["pre_head_norm"] > 0
+    assert 0.0 < cal["pre_head_peakiness"] <= 1.0
+    assert 0.0 <= cal["pre_head_anisotropy"] <= 1.0
+    assert 1.0 <= cal["pre_head_eff_rank"] <= config.n_embd
+    assert 0.0 < cal["pre_head_top1_var_frac"] <= 1.0
+    assert cal["raw_logit_std"] == pytest.approx(cal["lm_head_row_rms"] * cal["head_alignment_gain"], rel=1e-5)
     assert not model.transformer.h[-1]._forward_hooks
 
 

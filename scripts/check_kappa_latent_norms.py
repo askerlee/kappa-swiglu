@@ -125,18 +125,84 @@ def _temp_key(temp):
     return f"nll_T{temp:g}"
 
 
+class HiddenGeometryStats:
+    def __init__(self):
+        self.count = 0
+        self.unit_sum = None
+        self.sum_h = None
+        self.sum_hh = None
+
+    def observe(self, hidden):
+        h = hidden.detach().float()
+        if h.numel() == 0:
+            return
+        n = h.size(0)
+        h_norm = h.norm(dim=-1, keepdim=True)
+        nonzero = h_norm.squeeze(-1) > 0
+        unit_sum = (h[nonzero] / h_norm[nonzero]).sum(dim=0).to(device="cpu", dtype=torch.float64) if nonzero.any() else torch.zeros(h.size(-1), dtype=torch.float64)
+        sum_h = h.sum(dim=0).to(device="cpu", dtype=torch.float64)
+        sum_hh = (h.transpose(0, 1) @ h).to(device="cpu", dtype=torch.float64)
+        self.count += n
+        if self.unit_sum is None:
+            self.unit_sum = unit_sum
+            self.sum_h = sum_h
+            self.sum_hh = sum_hh
+        else:
+            self.unit_sum += unit_sum
+            self.sum_h += sum_h
+            self.sum_hh += sum_hh
+
+    def merge(self, other):
+        if other.count == 0:
+            return
+        self.count += other.count
+        if self.unit_sum is None:
+            self.unit_sum = other.unit_sum.clone()
+            self.sum_h = other.sum_h.clone()
+            self.sum_hh = other.sum_hh.clone()
+        else:
+            self.unit_sum += other.unit_sum
+            self.sum_h += other.sum_h
+            self.sum_hh += other.sum_hh
+
+    def summary(self):
+        if self.count == 0 or self.sum_h is None:
+            return dict(anisotropy=None, eff_rank=None, top1_var_frac=None)
+        mean_unit = self.unit_sum / self.count
+        anisotropy = float(mean_unit.square().sum().item())
+        mean_h = self.sum_h / self.count
+        cov = self.sum_hh / self.count - torch.outer(mean_h, mean_h)
+        cov = 0.5 * (cov + cov.transpose(0, 1))
+        eigvals = torch.linalg.eigvalsh(cov).clamp_min(0.0)
+        total_var = float(eigvals.sum().item())
+        if total_var <= 0:
+            return dict(anisotropy=anisotropy, eff_rank=None, top1_var_frac=None)
+        probs = eigvals / total_var
+        pos = probs > 0
+        eff_rank = float(math.exp(-(probs[pos] * probs[pos].log()).sum().item()))
+        top1_var_frac = float(probs[-1].item())
+        return dict(anisotropy=anisotropy, eff_rank=eff_rank, top1_var_frac=top1_var_frac)
+
+
 class LogitCalibrationProbe:
     def __init__(self, temperatures=None, chunk_tokens=512):
         self.temperatures = list(DEFAULT_LOGIT_TEMPERATURES if temperatures is None else temperatures)
         self.chunk_tokens = max(1, int(chunk_tokens))
         self.handle = None
         self.last_hidden = None
+        self.lm_head_row_rms = None
+        self.lm_head_row_norm_mean = None
+        self.hidden_geometry = {}
 
     def install(self, model):
         transformer = getattr(model, "transformer", None)
         blocks = getattr(transformer, "h", None)
         if blocks is None or len(blocks) == 0 or not hasattr(model, "lm_head"):
             raise RuntimeError("--check-logits requires a model with transformer.h and lm_head")
+        vocab_size = int(getattr(model.config, "vocab_size", model.lm_head.weight.size(0)))
+        row_norms_sq = model.lm_head.weight[:vocab_size].detach().float().square().sum(dim=-1)
+        self.lm_head_row_rms = float(row_norms_sq.mean().sqrt().item())
+        self.lm_head_row_norm_mean = float(row_norms_sq.sqrt().mean().item())
 
         def hook(module, args, output):
             self.last_hidden = output.detach()
@@ -149,16 +215,31 @@ class LogitCalibrationProbe:
             self.handle = None
         self.last_hidden = None
 
+    def geometry_summaries(self):
+        if dist.is_initialized():
+            parts = [None] * dist.get_world_size()
+            dist.all_gather_object(parts, self.hidden_geometry)
+            merged = {}
+            for part in parts:
+                for mode, stats in part.items():
+                    merged.setdefault(mode, HiddenGeometryStats()).merge(stats)
+        else:
+            merged = self.hidden_geometry
+        return {mode: stats.summary() for mode, stats in merged.items()}
+
     @torch.inference_mode()
     def observe_batch(self, model, targets, probe, mode):
         if self.last_hidden is None:
             raise RuntimeError("LogitCalibrationProbe did not capture final block hidden states")
-        hidden = norm(self.last_hidden)
+        raw_hidden = self.last_hidden
+        hidden = norm(raw_hidden)
         self.last_hidden = None
         vocab_size = int(getattr(model.config, "vocab_size", model.lm_head.weight.size(0)))
+        raw_flat = raw_hidden.reshape(-1, raw_hidden.size(-1))
         hidden_flat = hidden.reshape(-1, hidden.size(-1))
         targets_flat = targets.reshape(-1) if targets is not None else None
         num_tokens = hidden_flat.size(0)
+        geom = self.hidden_geometry.setdefault(mode, HiddenGeometryStats())
         for start in range(0, num_tokens, self.chunk_tokens):
             end = min(start + self.chunk_tokens, num_tokens)
             if targets_flat is not None:
@@ -166,13 +247,28 @@ class LogitCalibrationProbe:
                 valid = chunk_targets.ne(-1)
                 if not valid.any():
                     continue
+                chunk_raw = raw_flat[start:end][valid]
                 chunk_hidden = hidden_flat[start:end][valid]
                 chunk_targets = chunk_targets[valid]
             else:
+                chunk_raw = raw_flat[start:end]
                 chunk_hidden = hidden_flat[start:end]
                 chunk_targets = None
-            logits = model.lm_head(chunk_hidden)[:, :vocab_size].float()
-            logits = LOGIT_SOFTCAP * torch.tanh(logits / LOGIT_SOFTCAP)
+            raw_sq = chunk_raw.float().square()
+            raw_l2_sq = raw_sq.sum(dim=-1)
+            raw_l2 = raw_l2_sq.sqrt()
+            probe.observe("model", f"{mode}/pre_head_norm", raw_l2)
+            nz = raw_l2_sq > 0
+            if nz.any():
+                probe.observe("model", f"{mode}/pre_head_peakiness", raw_sq[nz].square().sum(dim=-1).pow(0.25) / raw_l2[nz])
+            geom.observe(chunk_hidden)
+
+            raw_logits = model.lm_head(chunk_hidden)[:, :vocab_size].float()
+            raw_logit_std = raw_logits.std(dim=-1, unbiased=False)
+            probe.observe("model", f"{mode}/raw_logit_std", raw_logit_std)
+            if self.lm_head_row_rms and self.lm_head_row_rms > 0:
+                probe.observe("model", f"{mode}/head_alignment_gain", raw_logit_std / self.lm_head_row_rms)
+            logits = LOGIT_SOFTCAP * torch.tanh(raw_logits / LOGIT_SOFTCAP)
             probe.observe("model", f"{mode}/logit_std", logits.std(dim=-1, unbiased=False))
             log_probs = F.log_softmax(logits, dim=-1)
             probs = log_probs.exp()
@@ -206,7 +302,10 @@ def _parabolic_minimum(temps, nlls, best_idx):
     return x_opt, y_opt
 
 
-def summarize_logit_calibration(summaries, modes, temperatures):
+def summarize_logit_calibration(summaries, modes, temperatures, logit_probe=None):
+    geometry = logit_probe.geometry_summaries() if logit_probe is not None else {}
+    lm_head_row_rms = logit_probe.lm_head_row_rms if logit_probe is not None else None
+    lm_head_row_norm_mean = logit_probe.lm_head_row_norm_mean if logit_probe is not None else None
     result = {}
     for mode in modes:
         entropy_key = f"model/{mode}/logit_entropy"
@@ -232,7 +331,22 @@ def summarize_logit_calibration(summaries, modes, temperatures):
             best_grid_temp = valid_temps[best_idx]
             best_grid_nll = valid_nlls[best_idx]
             opt_temp, opt_nll = _parabolic_minimum(valid_temps, valid_nlls, best_idx)
+        pre_norm_stats = summaries.get(f"model/{mode}/pre_head_norm") or {}
+        pre_peak_stats = summaries.get(f"model/{mode}/pre_head_peakiness") or {}
+        raw_std_stats = summaries.get(f"model/{mode}/raw_logit_std") or {}
+        head_gain_stats = summaries.get(f"model/{mode}/head_alignment_gain") or {}
+        geom_stats = geometry.get(mode) or {}
         result[mode] = dict(
+            pre_head_norm=pre_norm_stats.get("mean"),
+            pre_head_norm_cv=pre_norm_stats.get("cv"),
+            pre_head_peakiness=pre_peak_stats.get("mean"),
+            pre_head_anisotropy=geom_stats.get("anisotropy"),
+            pre_head_eff_rank=geom_stats.get("eff_rank"),
+            pre_head_top1_var_frac=geom_stats.get("top1_var_frac"),
+            lm_head_row_rms=lm_head_row_rms,
+            lm_head_row_norm_mean=lm_head_row_norm_mean,
+            head_alignment_gain=head_gain_stats.get("mean"),
+            raw_logit_std=raw_std_stats.get("mean"),
             entropy=summaries[entropy_key]["mean"],
             entropy_std=summaries[entropy_key]["std"],
             logit_std=summaries[f"model/{mode}/logit_std"]["mean"],
@@ -252,6 +366,16 @@ def summarize_logit_calibration(summaries, modes, temperatures):
 def print_logit_calibration(calibration):
     if not calibration:
         return
+    print0("Pre-head final-layer activations & head projection (raw_logit_std = lm_head_row_rms * head_alignment_gain):")
+    print0("Mode | pre_norm (CV) | pre_peak | aniso | eff_rank | top1_var | head_rms | head_align | raw_std")
+    for mode, stats in calibration.items():
+        print0(
+            f"{mode} | {format_number(stats.get('pre_head_norm'))} ({format_number(stats.get('pre_head_norm_cv'))}) | "
+            f"{format_number(stats.get('pre_head_peakiness'))} | {format_number(stats.get('pre_head_anisotropy'))} | "
+            f"{format_number(stats.get('pre_head_eff_rank'))} | {format_number(stats.get('pre_head_top1_var_frac'))} | "
+            f"{format_number(stats.get('lm_head_row_rms'))} | {format_number(stats.get('head_alignment_gain'))} | "
+            f"{format_number(stats.get('raw_logit_std'))}"
+        )
     print0("Logit distribution & temperature calibration (lower NLL is better; opt_T < 1 means smoother/under-confident, opt_T > 1 means sharper/over-confident):")
     print0("Mode | entropy | logit_std | top1_prob | NLL(T=1) | best_T | opt_T | dNLL(opt)")
     for mode, stats in calibration.items():
@@ -728,7 +852,26 @@ def compare_swiglu_reports(baseline_report, target_report, mode_a=None, mode_b=N
     cal_b = (target_report.get("logit_calibration") or {}).get(resolved_b)
     if cal_a and cal_b:
         logit_comparison = {}
-        for metric in ("entropy", "logit_std", "top1_prob", "nll_at_1", "optimal_temp", "optimal_nll", "delta_nll_optimal"):
+        for metric in (
+            "pre_head_norm",
+            "pre_head_norm_cv",
+            "pre_head_peakiness",
+            "pre_head_anisotropy",
+            "pre_head_eff_rank",
+            "pre_head_top1_var_frac",
+            "lm_head_row_rms",
+            "head_alignment_gain",
+            "raw_logit_std",
+            "logit_std",
+            "entropy",
+            "top1_prob",
+            "nll_at_1",
+            "optimal_temp",
+            "optimal_nll",
+            "delta_nll_optimal",
+        ):
+            if metric not in cal_a and metric not in cal_b:
+                continue
             va = cal_a.get(metric)
             vb = cal_b.get(metric)
             logit_comparison[metric] = dict(
@@ -924,7 +1067,7 @@ def main():
         summaries = probe.summaries()
         expert_summaries = summarize_experts(names, summaries)
         logit_calibration = (
-            summarize_logit_calibration(summaries, modes, logit_temperatures)
+            summarize_logit_calibration(summaries, modes, logit_temperatures, logit_probe=logit_probe)
             if check_logits else None
         )
         print_comparisons(names, summaries, expert_summaries, args.norm_location)
