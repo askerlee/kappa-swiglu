@@ -447,10 +447,15 @@ def print_swiglu_decomposition(names, summaries, expert_summaries=None):
             print0(f"{name} | {mode} | {' | '.join(cols)}")
 
 
+def _is_per_expert_name(name):
+    _, separator, expert_idx = name.rpartition(".expert")
+    return bool(separator and expert_idx.isdigit())
+
+
 def _report_layer_names(report):
     return [
         name for name in report.get("layer_kappa_enabled", {})
-        if ".expert" not in name
+        if not _is_per_expert_name(name)
     ]
 
 

@@ -501,28 +501,32 @@ def test_compare_swiglu_reports_identifies_case1_case2_case3(tmp_path, monkeypat
 
     base_vals = (80.0, 0.20, 0.20, 0.60, 0.50, 0.25, 0.85, 0.55)
     layers_base = {
-        "layer_case1": make_layer_stats(*base_vals),
-        "layer_case2": make_layer_stats(*base_vals),
-        "layer_case3": make_layer_stats(*base_vals),
+        "transformer.h.0.mlp": make_layer_stats(*base_vals),
+        "transformer.h.2.mlp.experts": make_layer_stats(*base_vals),
+        "transformer.h.3.mlp.experts": make_layer_stats(*base_vals),
     }
     layers_target = {
         # Case 1: smaller input, higher gate_peakiness & up_peakiness
-        "layer_case1": make_layer_stats(78.0, 0.24, 0.22, 0.60, 0.50, 0.25, 0.85, 0.55),
+        "transformer.h.0.mlp": make_layer_stats(78.0, 0.24, 0.22, 0.60, 0.50, 0.25, 0.85, 0.55),
         # Case 2: smaller input, higher gate_retention & alignment
-        "layer_case2": make_layer_stats(78.0, 0.20, 0.20, 0.66, 0.60, 0.36, 0.85, 0.55),
+        "transformer.h.2.mlp.experts": make_layer_stats(78.0, 0.20, 0.20, 0.66, 0.60, 0.36, 0.85, 0.55),
         # Case 3: smaller input, higher branch_balance
-        "layer_case3": make_layer_stats(78.0, 0.20, 0.20, 0.60, 0.50, 0.25, 0.98, 0.85),
+        "transformer.h.3.mlp.experts": make_layer_stats(78.0, 0.20, 0.20, 0.60, 0.50, 0.25, 0.98, 0.85),
     }
 
     def build_report(mode, layer_map):
         stats = {}
+        layer_kappa_enabled = {}
         for layer, metrics in layer_map.items():
+            layer_kappa_enabled[layer] = (mode != "baseline")
+            if layer.endswith(".experts"):
+                layer_kappa_enabled[f"{layer}.expert0"] = (mode != "baseline")
             for metric, val in metrics.items():
                 stats[f"{layer}/{mode}/{metric}"] = val
         return {
             "norm_location": "swiglu",
             "modes": [mode],
-            "layer_kappa_enabled": {layer: (mode != "baseline") for layer in layer_map},
+            "layer_kappa_enabled": layer_kappa_enabled,
             "statistics": stats,
             "expert_summary": {},
         }
@@ -543,9 +547,14 @@ def test_compare_swiglu_reports_identifies_case1_case2_case3(tmp_path, monkeypat
 
     cmp_data = json.loads(out_path.read_text())
     by_layer = {row["layer"]: row for row in cmp_data["layers"]}
-    assert by_layer["layer_case1"]["dominant"] == "case1"
-    assert by_layer["layer_case2"]["dominant"] == "case2"
-    assert by_layer["layer_case3"]["dominant"] == "case3"
+    assert list(by_layer) == [
+        "transformer.h.0.mlp",
+        "transformer.h.2.mlp.experts",
+        "transformer.h.3.mlp.experts",
+    ]
+    assert by_layer["transformer.h.0.mlp"]["dominant"] == "case1"
+    assert by_layer["transformer.h.2.mlp.experts"]["dominant"] == "case2"
+    assert by_layer["transformer.h.3.mlp.experts"]["dominant"] == "case3"
     out = capsys.readouterr().out
     assert "case1 (100%)" in out
     assert "case2 (100%)" in out
