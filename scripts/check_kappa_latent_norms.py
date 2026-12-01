@@ -30,10 +30,11 @@ from types import MethodType
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import load_model
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
-from nanochat.gpt import Qwen3MLP, Qwen3MLPExperts
+from nanochat.gpt import Qwen3MLP, Qwen3MLPExperts, norm
 from scripts.eval_kappa_effect import build_loader
 
 
@@ -96,6 +97,173 @@ SWIGLU_DECOMPOSITION_METRICS = (
     "branch_balance",
     "gate_up_ratio",
 )
+
+DEFAULT_LOGIT_TEMPERATURES = (0.7, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3)
+LOGIT_SOFTCAP = 15.0
+
+
+def parse_temperatures(spec):
+    if spec is None:
+        return list(DEFAULT_LOGIT_TEMPERATURES)
+    temps = []
+    for item in str(spec).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        value = float(item)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Temperatures must be finite positive numbers, got {item!r}")
+        temps.append(value)
+    if not temps:
+        raise ValueError("At least one temperature must be provided")
+    if not any(math.isclose(t, 1.0, rel_tol=0.0, abs_tol=1e-9) for t in temps):
+        temps.append(1.0)
+    return sorted(set(temps))
+
+
+def _temp_key(temp):
+    return f"nll_T{temp:g}"
+
+
+class LogitCalibrationProbe:
+    def __init__(self, temperatures=None, chunk_tokens=512):
+        self.temperatures = list(DEFAULT_LOGIT_TEMPERATURES if temperatures is None else temperatures)
+        self.chunk_tokens = max(1, int(chunk_tokens))
+        self.handle = None
+        self.last_hidden = None
+
+    def install(self, model):
+        transformer = getattr(model, "transformer", None)
+        blocks = getattr(transformer, "h", None)
+        if blocks is None or len(blocks) == 0 or not hasattr(model, "lm_head"):
+            raise RuntimeError("--check-logits requires a model with transformer.h and lm_head")
+
+        def hook(module, args, output):
+            self.last_hidden = output.detach()
+
+        self.handle = blocks[-1].register_forward_hook(hook)
+
+    def remove(self):
+        if self.handle is not None:
+            self.handle.remove()
+            self.handle = None
+        self.last_hidden = None
+
+    @torch.inference_mode()
+    def observe_batch(self, model, targets, probe, mode):
+        if self.last_hidden is None:
+            raise RuntimeError("LogitCalibrationProbe did not capture final block hidden states")
+        hidden = norm(self.last_hidden)
+        self.last_hidden = None
+        vocab_size = int(getattr(model.config, "vocab_size", model.lm_head.weight.size(0)))
+        hidden_flat = hidden.reshape(-1, hidden.size(-1))
+        targets_flat = targets.reshape(-1) if targets is not None else None
+        num_tokens = hidden_flat.size(0)
+        for start in range(0, num_tokens, self.chunk_tokens):
+            end = min(start + self.chunk_tokens, num_tokens)
+            if targets_flat is not None:
+                chunk_targets = targets_flat[start:end]
+                valid = chunk_targets.ne(-1)
+                if not valid.any():
+                    continue
+                chunk_hidden = hidden_flat[start:end][valid]
+                chunk_targets = chunk_targets[valid]
+            else:
+                chunk_hidden = hidden_flat[start:end]
+                chunk_targets = None
+            logits = model.lm_head(chunk_hidden)[:, :vocab_size].float()
+            logits = LOGIT_SOFTCAP * torch.tanh(logits / LOGIT_SOFTCAP)
+            probe.observe("model", f"{mode}/logit_std", logits.std(dim=-1, unbiased=False))
+            log_probs = F.log_softmax(logits, dim=-1)
+            probs = log_probs.exp()
+            probe.observe("model", f"{mode}/logit_entropy", -(probs * log_probs).sum(dim=-1))
+            probe.observe("model", f"{mode}/logit_top1_prob", probs.max(dim=-1).values)
+            if chunk_targets is not None:
+                for temp in self.temperatures:
+                    nll = F.cross_entropy(logits / temp, chunk_targets, reduction="none")
+                    probe.observe("model", f"{mode}/{_temp_key(temp)}", nll)
+
+
+def _parabolic_minimum(temps, nlls, best_idx):
+    if best_idx <= 0 or best_idx >= len(temps) - 1:
+        return temps[best_idx], nlls[best_idx]
+    x0, x1, x2 = temps[best_idx - 1], temps[best_idx], temps[best_idx + 1]
+    y0, y1, y2 = nlls[best_idx - 1], nlls[best_idx], nlls[best_idx + 1]
+    denom = (x0 - x1) * (x0 - x2) * (x1 - x2)
+    if abs(denom) < 1e-15:
+        return x1, y1
+    a = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / denom
+    b = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / denom
+    c = (x1 * x2 * (x1 - x2) * y0 + x2 * x0 * (x2 - x0) * y1 + x0 * x1 * (x0 - x1) * y2) / denom
+    if a <= 0:
+        return x1, y1
+    x_opt = -b / (2.0 * a)
+    if not (x0 <= x_opt <= x2):
+        return x1, y1
+    y_opt = a * x_opt * x_opt + b * x_opt + c
+    if not math.isfinite(y_opt) or y_opt > y1:
+        return x1, y1
+    return x_opt, y_opt
+
+
+def summarize_logit_calibration(summaries, modes, temperatures):
+    result = {}
+    for mode in modes:
+        entropy_key = f"model/{mode}/logit_entropy"
+        if entropy_key not in summaries:
+            continue
+        nll_by_temp = {}
+        valid_temps = []
+        valid_nlls = []
+        for temp in temperatures:
+            key = f"model/{mode}/{_temp_key(temp)}"
+            if key in summaries and summaries[key]["mean"] is not None:
+                nll_val = summaries[key]["mean"]
+                nll_by_temp[f"{temp:g}"] = nll_val
+                valid_temps.append(temp)
+                valid_nlls.append(nll_val)
+        nll_at_1 = nll_by_temp.get("1")
+        best_grid_temp = None
+        best_grid_nll = None
+        opt_temp = None
+        opt_nll = None
+        if valid_nlls:
+            best_idx = min(range(len(valid_nlls)), key=lambda i: valid_nlls[i])
+            best_grid_temp = valid_temps[best_idx]
+            best_grid_nll = valid_nlls[best_idx]
+            opt_temp, opt_nll = _parabolic_minimum(valid_temps, valid_nlls, best_idx)
+        result[mode] = dict(
+            entropy=summaries[entropy_key]["mean"],
+            entropy_std=summaries[entropy_key]["std"],
+            logit_std=summaries[f"model/{mode}/logit_std"]["mean"],
+            top1_prob=summaries[f"model/{mode}/logit_top1_prob"]["mean"],
+            nll_at_1=nll_at_1,
+            best_grid_temp=best_grid_temp,
+            best_grid_nll=best_grid_nll,
+            optimal_temp=opt_temp,
+            optimal_nll=opt_nll,
+            delta_nll_grid=None if (best_grid_nll is None or nll_at_1 is None) else best_grid_nll - nll_at_1,
+            delta_nll_optimal=None if (opt_nll is None or nll_at_1 is None) else opt_nll - nll_at_1,
+            nll_by_temp=nll_by_temp,
+        )
+    return result
+
+
+def print_logit_calibration(calibration):
+    if not calibration:
+        return
+    print0("Logit distribution & temperature calibration (lower NLL is better; opt_T < 1 means smoother/under-confident, opt_T > 1 means sharper/over-confident):")
+    print0("Mode | entropy | logit_std | top1_prob | NLL(T=1) | best_T | opt_T | dNLL(opt)")
+    for mode, stats in calibration.items():
+        dnll = "n/a" if stats["delta_nll_optimal"] is None else f"{stats['delta_nll_optimal']:+.5f}"
+        print0(
+            f"{mode} | {format_number(stats['entropy'])} | {format_number(stats['logit_std'])} | "
+            f"{format_number(stats['top1_prob'])} | {format_number(stats['nll_at_1'])} | "
+            f"{format_number(stats['best_grid_temp'])} | {format_number(stats['optimal_temp'])} | {dnll}"
+        )
+        if stats["nll_by_temp"]:
+            curve = ", ".join(f"T={t}:{format_number(v)}" for t, v in stats["nll_by_temp"].items())
+            print0(f"  {mode} NLL(T): {curve}")
 
 
 class LatentNormProbe:
@@ -555,7 +723,21 @@ def compare_swiglu_reports(baseline_report, target_report, mode_a=None, mode_b=N
             dominant=dominant,
             dominant_share=dominant_share,
         ))
-    return dict(mode_a=resolved_a, mode_b=resolved_b, layers=rows)
+    logit_comparison = None
+    cal_a = (baseline_report.get("logit_calibration") or {}).get(resolved_a)
+    cal_b = (target_report.get("logit_calibration") or {}).get(resolved_b)
+    if cal_a and cal_b:
+        logit_comparison = {}
+        for metric in ("entropy", "logit_std", "top1_prob", "nll_at_1", "optimal_temp", "optimal_nll", "delta_nll_optimal"):
+            va = cal_a.get(metric)
+            vb = cal_b.get(metric)
+            logit_comparison[metric] = dict(
+                baseline=va,
+                target=vb,
+                diff=None if (va is None or vb is None) else vb - va,
+                pct=_pct_change(_safe_ratio(vb, va)),
+            )
+    return dict(mode_a=resolved_a, mode_b=resolved_b, layers=rows, logit_comparison=logit_comparison)
 
 
 def print_swiglu_report_comparison(comparison):
@@ -593,6 +775,16 @@ def print_swiglu_report_comparison(comparison):
         f"case2 (gate/alignment)={case_counts['case2']}, "
         f"case3 (branch balance)={case_counts['case3']}"
     )
+    logit_cmp = comparison.get("logit_comparison")
+    if logit_cmp:
+        print0(f"Logit calibration comparison ({comparison['mode_a']} -> {comparison['mode_b']}):")
+        print0("Metric | baseline | target | diff | change (%)")
+        for metric, vals in logit_cmp.items():
+            diff = "n/a" if vals["diff"] is None else f"{vals['diff']:+.5f}"
+            print0(
+                f"{metric} | {format_number(vals['baseline'])} | {format_number(vals['target'])} | "
+                f"{diff} | {fmt_pct(vals['pct'])}"
+            )
 
 
 def parse_args():
@@ -607,12 +799,19 @@ def parse_args():
     parser.add_argument("--device-type", choices=["", "cuda", "cpu", "mps"], default="")
     parser.add_argument("--norm-location", choices=["mlp", "swiglu"], default="mlp", help="measure MLP boundaries (default) or concatenated gate/up inputs and gated-product output of SwiGLU")
     parser.add_argument("--per-expert", action="store_true", help="retain individual expert statistics in JSON; console always summarizes each layer")
+    parser.add_argument("--check-logits", action="store_true", help="measure next-token predictive entropy, logit std, top-1 prob, and temperature-scaled NLL calibration")
+    parser.add_argument("--logit-temperatures", type=str, default=None, help="comma-separated temperatures for --check-logits (default: 0.7,0.8,0.85,0.9,0.95,1.0,1.05,1.1,1.15,1.2,1.3)")
     parser.add_argument("--output", type=Path, default=None, help="write full statistics as JSON on rank 0")
     parser.add_argument("--compare-json", nargs=2, type=Path, metavar=("BASELINE_JSON", "TARGET_JSON"), default=None, help="compare two saved --norm-location swiglu JSON reports and attribute structural gain changes to case 1/2/3")
     parser.add_argument("--compare-modes", nargs=2, metavar=("MODE_A", "MODE_B"), default=None, help="modes to compare for --compare-json (default: baseline if present else enabled)")
     args = parser.parse_args()
     if args.compare_json is None and (args.eval_tokens <= 0 or args.device_batch_size <= 0):
         parser.error("--eval-tokens and --device-batch-size must be positive")
+    if args.logit_temperatures is not None:
+        try:
+            parse_temperatures(args.logit_temperatures)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 
@@ -663,6 +862,9 @@ def main():
     device_type = args.device_type or autodetect_device_type()
     _, rank, _, world_size, device = compute_init(device_type)
     probe = LatentNormProbe(per_expert=True, norm_location=args.norm_location)
+    check_logits = bool(getattr(args, "check_logits", False))
+    logit_temperatures = parse_temperatures(getattr(args, "logit_temperatures", None)) if check_logits else None
+    logit_probe = LogitCalibrationProbe(temperatures=logit_temperatures) if check_logits else None
     states = []
     try:
         model, tokenizer, meta = load_model(
@@ -676,6 +878,8 @@ def main():
         names = probe.install(model)
         if not names:
             raise RuntimeError("Checkpoint has no supported Qwen3 dense or expert MLP layers")
+        if logit_probe is not None:
+            logit_probe.install(model)
         has_kappa = any(enabled for _, enabled in states)
         modes = ("enabled", "disabled") if has_kappa else ("baseline",)
         sequence_len = meta["model_config"]["sequence_len"]
@@ -713,13 +917,21 @@ def main():
                         module.set_kappa_swiglu_enabled(originally_enabled and mode == "enabled")
                     _, losses = model(inputs, targets)
                     probe.observe("model", f"{mode}/nll", losses["ntp_loss"])
+                    if logit_probe is not None:
+                        logit_probe.observe_batch(model, targets, probe, mode)
                 if step == 0 or (step + 1) % 10 == 0 or step + 1 == steps:
                     print0(f"Processed {step + 1}/{steps} batches ({', '.join(modes)})")
         summaries = probe.summaries()
         expert_summaries = summarize_experts(names, summaries)
+        logit_calibration = (
+            summarize_logit_calibration(summaries, modes, logit_temperatures)
+            if check_logits else None
+        )
         print_comparisons(names, summaries, expert_summaries, args.norm_location)
         for mode in modes:
             print0(f"{mode} validation NLL: {format_number(summaries[f'model/{mode}/nll']['mean'])}")
+        if logit_calibration:
+            print_logit_calibration(logit_calibration)
         nonfinite = sum(stats["nonfinite"] for stats in summaries.values())
         if nonfinite:
             print0(f"WARNING: {nonfinite} nonfinite observations excluded; inspect JSON counts.")
@@ -743,9 +955,13 @@ def main():
                     if args.norm_location == "swiglu" else {"input": "MLP input", "output": "MLP output after down-projection"}
                 ),
             )
+            if logit_calibration is not None:
+                report["logit_calibration"] = logit_calibration
             args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
             print0(f"Wrote {args.output}")
     finally:
+        if logit_probe is not None:
+            logit_probe.remove()
         probe.remove()
         for module, enabled in states:
             module.set_kappa_swiglu_enabled(enabled)

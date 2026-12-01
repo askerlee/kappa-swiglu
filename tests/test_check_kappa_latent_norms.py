@@ -561,3 +561,114 @@ def test_compare_swiglu_reports_identifies_case1_case2_case3(tmp_path, monkeypat
     assert "case1 (100%)" in out
     assert "case2 (100%)" in out
     assert "case3 (100%)" in out
+
+
+def test_logit_calibration_probe_matches_exact_gpt_logits_and_ignores_masked_targets():
+    from nanochat.gpt import GPT
+
+    torch.manual_seed(0)
+    config = GPTConfig(
+        sequence_len=8, vocab_size=19, n_layer=2, n_head=2, n_kv_head=2, n_embd=32,
+        n_exp=2, moe_top_k=1, moe_start_layer=1, use_kappa_swiglu=False,
+        use_aux_loss=False, use_router_z_loss=False, router_tie_noise_steps=0,
+    )
+    model = GPT(config).eval()
+    model.init_weights()
+    with torch.no_grad():
+        model.lm_head.weight.normal_(0.0, 0.5)
+
+    inputs = torch.randint(0, config.vocab_size, (2, 4))
+    targets = torch.randint(0, config.vocab_size, (2, 4))
+    targets[0, -1] = -1
+
+    temps = check_kappa_latent_norms.parse_temperatures("0.5, 1.5")
+    assert temps == [0.5, 1.0, 1.5]
+
+    probe = LatentNormProbe()
+    logit_probe = check_kappa_latent_norms.LogitCalibrationProbe(temperatures=temps, chunk_tokens=3)
+    with torch.inference_mode():
+        full_logits = model(inputs).float()
+        valid = targets != -1
+        valid_logits = full_logits[valid]
+        valid_targets = targets[valid]
+        expected_std = valid_logits.std(dim=-1, unbiased=False).mean().item()
+        expected_log_probs = torch.nn.functional.log_softmax(valid_logits, dim=-1)
+        expected_probs = expected_log_probs.exp()
+        expected_entropy = (-(expected_probs * expected_log_probs).sum(dim=-1)).mean().item()
+        expected_top1 = expected_probs.max(dim=-1).values.mean().item()
+        expected_nlls = {
+            f"{t:g}": torch.nn.functional.cross_entropy(valid_logits / t, valid_targets).item()
+            for t in temps
+        }
+
+        probe.install(model)
+        logit_probe.install(model)
+        try:
+            probe.mode = "baseline"
+            _, losses = model(inputs, targets)
+            probe.observe("model", "baseline/nll", losses["ntp_loss"])
+            logit_probe.observe_batch(model, targets, probe, "baseline")
+        finally:
+            logit_probe.remove()
+            probe.remove()
+
+    summaries = probe.summaries()
+    cal = check_kappa_latent_norms.summarize_logit_calibration(summaries, ("baseline",), temps)["baseline"]
+    assert cal["logit_std"] == pytest.approx(expected_std, rel=1e-5)
+    assert cal["entropy"] == pytest.approx(expected_entropy, rel=1e-5)
+    assert cal["top1_prob"] == pytest.approx(expected_top1, rel=1e-5)
+    assert cal["nll_at_1"] == pytest.approx(expected_nlls["1"], rel=1e-5)
+    assert cal["nll_at_1"] == pytest.approx(summaries["model/baseline/nll"]["mean"], rel=1e-5)
+    for t_str, expected_val in expected_nlls.items():
+        assert cal["nll_by_temp"][t_str] == pytest.approx(expected_val, rel=1e-5)
+    assert cal["best_grid_nll"] == pytest.approx(min(expected_nlls.values()), rel=1e-5)
+    assert cal["optimal_nll"] <= cal["best_grid_nll"] + 1e-12
+    assert not model.transformer.h[-1]._forward_hooks
+
+
+def test_compare_swiglu_reports_includes_logit_calibration(tmp_path, monkeypatch, capsys):
+    def make_report(mode, entropy, logit_std, top1, nll, opt_t):
+        layer = "transformer.h.0.mlp"
+        return {
+            "norm_location": "swiglu",
+            "modes": [mode],
+            "layer_kappa_enabled": {layer: (mode != "baseline")},
+            "statistics": {
+                f"{layer}/{mode}/{m}": {"mean": v}
+                for m, v in (
+                    ("input_norm", 80.0), ("output_norm", 24.0), ("gain", 0.3),
+                    ("gate_peakiness", 0.2), ("up_peakiness", 0.2), ("gate_retention", 0.6),
+                    ("gate_pos_energy", 0.5), ("gate_up_align", 0.25), ("branch_balance", 0.9),
+                    ("gate_up_ratio", 0.8),
+                )
+            },
+            "expert_summary": {},
+            "logit_calibration": {
+                mode: {
+                    "entropy": entropy,
+                    "logit_std": logit_std,
+                    "top1_prob": top1,
+                    "nll_at_1": nll,
+                    "optimal_temp": opt_t,
+                    "optimal_nll": nll - 0.01,
+                    "delta_nll_optimal": -0.01,
+                }
+            },
+        }
+
+    base_path = tmp_path / "base.json"
+    target_path = tmp_path / "kappa.json"
+    out_path = tmp_path / "cmp.json"
+    base_path.write_text(json.dumps(make_report("baseline", 2.5, 3.0, 0.45, 2.80, 1.00)))
+    target_path.write_text(json.dumps(make_report("enabled", 2.7, 2.8, 0.40, 2.78, 0.92)))
+
+    args = SimpleNamespace(compare_json=[base_path, target_path], compare_modes=None, output=out_path)
+    monkeypatch.setattr(check_kappa_latent_norms, "parse_args", lambda: args)
+    check_kappa_latent_norms.main()
+
+    cmp_data = json.loads(out_path.read_text())
+    assert cmp_data["logit_comparison"]["entropy"]["diff"] == pytest.approx(0.2)
+    assert cmp_data["logit_comparison"]["optimal_temp"]["diff"] == pytest.approx(-0.08)
+    out = capsys.readouterr().out
+    assert "Logit calibration comparison (baseline -> enabled):" in out
+    assert "optimal_temp | 1 | 0.92" in out
