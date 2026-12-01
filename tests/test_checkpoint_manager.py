@@ -28,6 +28,19 @@ def test_checkpoint_config_migrates_kappa_start_layer(metadata, expected):
     assert not hasattr(config, "kappa_bias_start_layer")
 
 
+def test_checkpoint_config_patches_legacy_unused_gate_proj_kappa_input():
+    disabled_metadata = {"use_kappa_swiglu": False, "kappa_input": "gate_proj"}
+    _patch_missing_config_keys(disabled_metadata)
+    config = GPTConfig(**disabled_metadata)
+    assert config.use_kappa_swiglu is False
+    assert config.kappa_input == "router_probs"
+
+    enabled_metadata = {"use_kappa_swiglu": True, "kappa_input": "gate_proj"}
+    _patch_missing_config_keys(enabled_metadata)
+    with pytest.raises(ValueError, match="kappa_input must be one of"):
+        GPTConfig(**enabled_metadata)
+
+
 def test_checkpoint_rename_migration_updates_kappa_start_layer_in_model_config():
     from scripts.migrate_checkpoint_renames import rename_legacy_keys, _infer_model_config_updates_from_model_data
 

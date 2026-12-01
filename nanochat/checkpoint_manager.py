@@ -28,6 +28,12 @@ def _patch_missing_config_keys(model_config_kwargs):
     if "kappa_bias_start_layer" in model_config_kwargs:
         legacy_start_layer = model_config_kwargs.pop("kappa_bias_start_layer")
         model_config_kwargs.setdefault("kappa_start_layer", legacy_start_layer)
+    if (
+        not model_config_kwargs.get("use_kappa_swiglu", False)
+        and model_config_kwargs.get("kappa_input") == "gate_proj"
+    ):
+        model_config_kwargs["kappa_input"] = "router_probs"
+        log0("Patching legacy unused kappa_input='gate_proj' in model config to 'router_probs'")
     # Old models were trained with full context (no sliding window)
     if "window_pattern" not in model_config_kwargs:
         model_config_kwargs["window_pattern"] = "L"
