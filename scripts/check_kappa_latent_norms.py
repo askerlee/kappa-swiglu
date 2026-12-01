@@ -12,12 +12,11 @@ before routing weights and aggregation; padding slots are excluded. This is an
 inference ablation of one trained checkpoint, not a comparison of training runs.
 Non-kappa layers are included. Checkpoints without kappa run one baseline pass.
 By default, input/output refer to the MLP boundaries. --norm-location swiglu
-measures input [gate_proj(x), up_proj(x)] and output activation(gate) * up,
-before the down-projection, and records an exact multiplicative gain
-decomposition into Case 1 (sparsity/peakiness), Case 2 (positive-gate retention
-and gate-up alignment), and Case 3 (branch balance). When configured, RMSNorm
-is applied to the activated gate before multiplication. The input norm combines
-both branches.
+measures input [gate_proj(x), up_proj(x)] and output activation(gate) * up
+before any swiglu_norm_output RMSNorm and before the down-projection, and
+records an exact multiplicative gain decomposition into Case 1
+(sparsity/peakiness), Case 2 (positive-gate retention and gate-up alignment),
+and Case 3 (branch balance). The input norm combines both branches.
 The checkpoint's unweighted zero-sum kappa penalties are computed once,
 independently of the evaluation data and whether training used the penalty.
 """
@@ -34,7 +33,7 @@ import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_model
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
-from nanochat.gpt import Qwen3MLP, Qwen3MLPExperts, norm
+from nanochat.gpt import Qwen3MLP, Qwen3MLPExperts
 from scripts.eval_kappa_effect import build_loader
 
 
@@ -167,19 +166,16 @@ class LatentNormProbe:
                     )
                 else:
                     activated = module.act_fn(gate_raw)
-                if module.swiglu_norm_output:
-                    activated = norm(activated)
                 self.capture_activated_gate_stats(module, activated)
+                self.activations[module]["activated_gate"] = activated
 
             def up_hook(current, args, output):
-                self.capture_up_stats(module, output)
-
-            def product_hook(current, args):
-                self.activations.setdefault(module, {})["product"] = args[0].detach()
+                up = output.detach()
+                self.capture_up_stats(module, up)
+                self.activations[module]["up"] = up
 
             self.handles.append(module.gate_proj.register_forward_hook(gate_hook))
             self.handles.append(module.c_fc.register_forward_hook(up_hook))
-            self.handles.append(module.c_proj.register_forward_pre_hook(product_hook))
 
     def measurement(self, module, inputs, output):
         if self.norm_location == "mlp":
@@ -191,14 +187,12 @@ class LatentNormProbe:
             values["up_l2_sq"] = up_sq.sum(dim=-1)
             values["up_l4_4"] = up_sq.square().sum(dim=-1)
             activated_gate = values["activated_gate"]
-            if module.swiglu_norm_output:
-                activated_gate = norm(activated_gate)
             act_sq = activated_gate.detach().float().square()
             values["act_l2_sq"] = act_sq.sum(dim=-1)
             values["act_l4_4"] = act_sq.square().sum(dim=-1)
             output = activated_gate * up
         else:
-            output = values["product"]
+            output = values["activated_gate"] * values["up"]
         input_l2_sq = values["gate_l2_sq"] + values["up_l2_sq"]
         return input_l2_sq.sqrt(), output, values
 
@@ -354,7 +348,7 @@ def print_comparisons(names, summaries, expert_summaries=None, norm_location="ml
 
     print0("CV: lower means more uniform across tokens/valid expert assignments.")
     if norm_location == "swiglu":
-        print0("SwiGLU norms: input=[gate_proj(x), up_proj(x)], output=activated gate (optionally RMS-normalized) * up before down-projection.")
+        print0("SwiGLU norms: input=[gate_proj(x), up_proj(x)], output=activated gate * up (before any swiglu_norm_output RMSNorm and down-projection).")
     else:
         print0("Norms are at the MLP input and final projected output, not internal SwiGLU boundaries.")
     print0("MoE: each column is mean +/- population std across observed experts (equal weight).")
@@ -743,8 +737,9 @@ def main():
                 expert_summary=expert_summaries,
                 zerosum_kappa_loss=zerosum_kappa_loss,
                 norm_location=args.norm_location,
+                swiglu_norm_output=bool(getattr(model.config, "swiglu_norm_output", False)),
                 norm_definition=(
-                    {"input": "concat(gate_proj(x), up_proj(x))", "output": "activated gate (RMS-normalized if configured) * up_proj(x)"}
+                    {"input": "concat(gate_proj(x), up_proj(x))", "output": "activated gate * up_proj(x) (before any swiglu_norm_output RMSNorm)"}
                     if args.norm_location == "swiglu" else {"input": "MLP input", "output": "MLP output after down-projection"}
                 ),
             )

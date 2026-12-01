@@ -183,12 +183,13 @@ def test_dense_swiglu_norms_match_explicit_branches(has_kappa, mixed_precision, 
             activated_gate = gate * torch.sigmoid(gate * torch.tensor(slope, dtype=gate.dtype))
         else:
             activated_gate = disabled_gate
-        if normalize_output:
-            activated_gate = torch.nn.functional.rms_norm(activated_gate, (dense.intermediate_size,))
-            disabled_gate = torch.nn.functional.rms_norm(disabled_gate, (dense.intermediate_size,))
         product = activated_gate * up
         disabled_product = disabled_gate * up
-        expected = dense.c_proj(product)
+        if normalize_output:
+            model_activated_gate = torch.nn.functional.rms_norm(activated_gate, (dense.intermediate_size,))
+        else:
+            model_activated_gate = activated_gate
+        expected = dense.c_proj(model_activated_gate * up)
         try:
             probe.install(torch.nn.Sequential(dense))
             actual = dense(inputs, valid_token_mask=mask)
@@ -232,12 +233,13 @@ def test_expert_swiglu_norms_match_explicit_branches(kappa_input, has_kappa, mix
         pre = torch.cat((gate.float(), up.float()), dim=-1)
         disabled_gate = experts.act_fn(gate)
         activated_gate = experts._apply_kappa_slope_scaled_activation_inference(gate, scores) if has_kappa else disabled_gate
-        if normalize_output:
-            activated_gate = torch.nn.functional.rms_norm(activated_gate, (experts.intermediate_size,))
-            disabled_gate = torch.nn.functional.rms_norm(disabled_gate, (experts.intermediate_size,))
         product = activated_gate * up
         disabled_product = disabled_gate * up
-        expected = torch.bmm(product, experts.c_proj)
+        if normalize_output:
+            model_activated_gate = torch.nn.functional.rms_norm(activated_gate, (experts.intermediate_size,))
+        else:
+            model_activated_gate = activated_gate
+        expected = torch.bmm(model_activated_gate * up, experts.c_proj)
         try:
             probe.install(torch.nn.Sequential(experts))
             actual = experts(inputs, selected_gate_scores=scores, valid_score_mask=mask)
