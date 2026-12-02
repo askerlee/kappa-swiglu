@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 
@@ -423,3 +424,37 @@ def test_nonfinite_grad_debug_guard_is_wired_before_optimizer_step():
     assert 'grad_issue = find_first_nonfinite_grad(orig_model)' in source
     assert 'Non-finite gradient detected before optimizer.step' in source
     assert 'loss_snapshot = summarize_loss_snapshot(loss, micro_losses)' in source
+
+
+def test_kappa_end_layer_default_excludes_last_layer():
+    for script in (BASE_TRAIN, BASE_TRAIN_MIX):
+        source = script.read_text()
+        assert 'parser.add_argument("--kappa-end-layer", dest="kappa_end_layer", type=int, default=-1,' in source
+        assert 'kappa_end_layer=args.kappa_end_layer,' in source
+
+
+@pytest.mark.parametrize("num_moe_layers", [-1, 0, 1])
+def test_kappa_end_layer_minus_one_disables_last_layer_moe_and_dense(num_moe_layers):
+    from nanochat.configuration_nanomoe_gpt import GPTConfig
+    from nanochat.gpt import GPT
+
+    config = GPTConfig(
+        n_layer=4, n_head=2, n_kv_head=2, n_embd=32, vocab_size=64,
+        n_exp=2, moe_top_k=1, moe_start_layer=1, num_moe_layers=num_moe_layers,
+        use_kappa_swiglu=True, constant_kappa_bias_dense_layers=True,
+        kappa_start_layer=0, kappa_end_layer=-1,
+    )
+    model = GPT(config)
+    for layer_idx, block in enumerate(model.transformer.h):
+        mlp = block.mlp
+        target = getattr(mlp, "experts", mlp)
+        expected = layer_idx < 3
+        assert target.kappa_swiglu_enabled is expected
+        if hasattr(mlp, "experts"):
+            assert target.use_kappa_swiglu is expected
+        else:
+            assert target.has_kappa_swiglu is expected
+    assert not any(
+        name.startswith("transformer.h.3.") and "kappa_" in name
+        for name, _ in model.named_parameters()
+    )

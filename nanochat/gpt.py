@@ -1191,6 +1191,26 @@ class MLPExperts(nn.Module):
         return proj_out
 
 
+def _resolve_kappa_end_layer(config):
+    end_layer = getattr(config, 'kappa_end_layer', None)
+    if end_layer is None:
+        return None
+    end_layer = int(end_layer)
+    if end_layer < 0:
+        return max(0, int(getattr(config, 'n_layer', 0)) + end_layer)
+    return end_layer
+
+
+def _kappa_enabled_for_layer(config, layer_idx):
+    if layer_idx is None:
+        return True
+    kappa_start_layer = int(getattr(config, 'kappa_start_layer', 0))
+    kappa_end_layer = _resolve_kappa_end_layer(config)
+    return layer_idx >= kappa_start_layer and (
+        kappa_end_layer is None or layer_idx < kappa_end_layer
+    )
+
+
 # Borrowed Qwen3MoeMLP implementation from modeling_qwen3_moe.py.
 class Qwen3MLP(nn.Module):
     def __init__(self, config, layer_idx=None):
@@ -1218,14 +1238,11 @@ class Qwen3MLP(nn.Module):
             persistent=False,
         )
         self.global_kappa_param_granularity = getattr(config, 'global_kappa_param_granularity', 'per-gate')
-        kappa_start_layer = int(getattr(config, 'kappa_start_layer', 0))
         self.use_kappa_swiglu = (
             bool(getattr(config, 'use_kappa_swiglu', False))
             and bool(getattr(config, 'constant_kappa_bias_dense_layers', False))
         )
-        self.has_kappa_swiglu = self.use_kappa_swiglu and (
-            layer_idx is None or layer_idx >= kappa_start_layer
-        )
+        self.has_kappa_swiglu = self.use_kappa_swiglu and _kappa_enabled_for_layer(config, layer_idx)
         self.kappa_swiglu_enabled = self.has_kappa_swiglu
         self._shared_kappa_bias = None
         self._eval_kappa_slope_scales_cache = None
@@ -1415,9 +1432,9 @@ class Qwen3MLPExperts(nn.Module):
         self.global_kappa_param_granularity = getattr(config, 'global_kappa_param_granularity', 'per-gate')
         self.gate_stats_threshold = float(getattr(config, 'gate_stats_threshold', 0.1))
         self.gate_stats_topk = int(getattr(config, 'gate_stats_topk', 16))
-        kappa_start_layer = int(getattr(config, 'kappa_start_layer', 0))
-        self.use_kappa_swiglu = bool(getattr(config, 'use_kappa_swiglu', False)) and (
-            layer_idx is None or layer_idx >= kappa_start_layer
+        self.use_kappa_swiglu = (
+            bool(getattr(config, 'use_kappa_swiglu', False))
+            and _kappa_enabled_for_layer(config, layer_idx)
         )
         self.kappa_swiglu_enabled = self.use_kappa_swiglu
         self.log_implicit_gate_proj_bias = bool(getattr(config, 'log_implicit_gate_proj_bias', False))

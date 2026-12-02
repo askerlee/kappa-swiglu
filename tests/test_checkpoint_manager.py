@@ -41,6 +41,21 @@ def test_checkpoint_config_patches_legacy_unused_gate_proj_kappa_input():
         GPTConfig(**enabled_metadata)
 
 
+def test_patch_missing_keys_respects_kappa_end_layer_excluding_last_layer():
+    config = GPTConfig(
+        n_layer=4, n_head=2, n_kv_head=2, n_embd=32, vocab_size=64,
+        n_exp=2, moe_start_layer=1, use_kappa_swiglu=True,
+        constant_kappa_bias_dense_layers=True,
+        kappa_start_layer=0, kappa_end_layer=-1,
+    )
+    model_data = {}
+    _patch_missing_keys(model_data, config)
+    assert "transformer.h.0.mlp.kappa_bias" in model_data
+    assert "transformer.h.1.mlp.experts.kappa_bias" in model_data
+    assert "transformer.h.2.mlp.experts.kappa_bias" in model_data
+    assert not any(k.startswith("transformer.h.3.") and "kappa_" in k for k in model_data)
+
+
 def test_checkpoint_rename_migration_updates_kappa_start_layer_in_model_config():
     from scripts.migrate_checkpoint_renames import rename_legacy_keys, _infer_model_config_updates_from_model_data
 

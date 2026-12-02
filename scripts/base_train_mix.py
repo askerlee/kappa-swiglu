@@ -290,6 +290,8 @@ parser.add_argument("--disable-kappa-bias", type=str2bool, nargs='?', const=True
                     help="force effective kappa bias to zero while keeping kappa scale enabled")
 parser.add_argument("--kappa-start-layer", dest="kappa_start_layer", type=int, default=2,
                     help="first transformer layer index where kappa_bias is enabled (default: when omitted and MoE is enabled, use min(moe_start_layer + 2, depth//2, 5); overridden to 0 by --constant-kappa-dense-layers)")
+parser.add_argument("--kappa-end-layer", dest="kappa_end_layer", type=int, default=-1,
+                    help="exclusive upper bound on transformer layer index where kappa is enabled (supports Python negative indices; default: -1 excludes the last layer whether MoE or dense; set >= depth to include the last layer)")
 parser.add_argument("--log-implicit-gate-proj-bias", dest="log_implicit_gate_proj_bias", type=str2bool, nargs='?', const=True, default=False,
                     help="log the implicit kappa bias top/bottom 5% stats for MoE experts; this can be enabled independently of --use-kappa-swiglu")
 parser.add_argument("--kappa-lr-max-scale",
@@ -675,6 +677,7 @@ def build_model_meta(depth):
         global_kappa_param_granularity=args.global_kappa_granularity,
         disable_kappa_bias=args.disable_kappa_bias,
         kappa_start_layer=args.kappa_start_layer,
+        kappa_end_layer=args.kappa_end_layer,
         log_implicit_gate_proj_bias=args.log_implicit_gate_proj_bias,
         bilinear_mlp_moe=args.bilinear_mlp_moe,
         swiglu_norm_reg=args.swiglu_norm_reg,
@@ -1373,12 +1376,11 @@ def average_step_losses(step_losses, grad_accum_normalizer):
 
 
 def get_dense_kappa_bias_stat_layer_indices(model):
-    start_layer = max(0, int(getattr(model.config, 'kappa_start_layer', 0)))
     return [
         layer_idx
-        for layer_idx in range(start_layer, len(model.transformer.h))
+        for layer_idx in range(len(model.transformer.h))
         if not hasattr(model.transformer.h[layer_idx].mlp, 'experts')
-        and bool(getattr(model.transformer.h[layer_idx].mlp, 'use_kappa_swiglu', False))
+        and bool(getattr(model.transformer.h[layer_idx].mlp, 'has_kappa_swiglu', False))
     ]
 
 def snapshot_exp_gate_implicit_bias_signs(model, moe_layer_indices):

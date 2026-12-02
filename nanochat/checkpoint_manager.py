@@ -191,10 +191,23 @@ def _override_kappa_scale_values(model_data, model_kwargs):
     return model_kwargs
 
 
+def _resolve_kappa_end_layer(model_config):
+    end_layer = getattr(model_config, "kappa_end_layer", None)
+    if end_layer is None:
+        return None
+    end_layer = int(end_layer)
+    if end_layer < 0:
+        return max(0, int(getattr(model_config, "n_layer", 0)) + end_layer)
+    return end_layer
+
+
 def _kappa_bias_enabled_for_layer(model_config, layer_idx):
-    return bool(getattr(model_config, "use_kappa_swiglu", False)) and (
-        layer_idx >= int(getattr(model_config, "kappa_start_layer", 0))
-    )
+    if not bool(getattr(model_config, "use_kappa_swiglu", False)):
+        return False
+    if layer_idx < int(getattr(model_config, "kappa_start_layer", 0)):
+        return False
+    end_layer = _resolve_kappa_end_layer(model_config)
+    return end_layer is None or layer_idx < end_layer
 
 
 def _resize_ut_layer_scalars(value, target_shape, name):

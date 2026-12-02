@@ -34,6 +34,7 @@ class GPTConfig:
         global_kappa_param_granularity: str = "per-gate",
         disable_kappa_bias: bool = False,
         kappa_start_layer: int = 0,
+        kappa_end_layer: int | None = None,
         log_implicit_gate_proj_bias: bool = False,
         gate_stats_threshold: float = 0.1,
         gate_stats_topk: int = 16,
@@ -136,6 +137,7 @@ class GPTConfig:
             raise ValueError(
                 f"kappa_start_layer must be >= 0, got {kappa_start_layer}"
             )
+        self.kappa_end_layer = None if kappa_end_layer is None else int(kappa_end_layer)
         self.log_implicit_gate_proj_bias = bool(log_implicit_gate_proj_bias)
         self.gate_stats_threshold = float(gate_stats_threshold)
         self.gate_stats_topk = int(gate_stats_topk)
