@@ -281,7 +281,7 @@ parser.add_argument("--dense-kappa-slope-max-scale", type=float, default=2.0,
 parser.add_argument("--kappa-slope-max-scale-warmup-iteration-frac",
                     dest="kappa_slope_max_scale_warmup_iteration_frac", type=float, default=0.15,
                     help="fraction of total iterations used to warm gate slope max scales from 1.0 to --moe-kappa-slope-max-scale / --dense-kappa-slope-max-scale after the initial delay window")
-parser.add_argument("--constant-kappa-dense-layers", dest="constant_kappa_dense_layers", type=str2bool, nargs='?', const=True, default=False,
+parser.add_argument("--constant-kappa-dense-layers", dest="constant_kappa_dense_layers", type=str2bool, nargs='?', const=True, default=True,
                     help="apply the constant kappa_bias path to every dense transformer MLP layer, even when MoE layers use top_logits or router_probs")
 parser.add_argument("--global-kappa-granularity", dest="global_kappa_granularity", type=str, default="per-gate",
                     choices=["per-gate", "per-expert", "per-layer", "global"],
