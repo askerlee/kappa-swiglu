@@ -123,11 +123,16 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         max_length = max(len(ids) for ids in prompt_ids)
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
+        valid_token_mask = torch.tensor(
+            [[True] * len(ids) + [False] * (max_length - len(ids)) for ids in prompt_ids],
+            dtype=torch.bool,
+            device=device,
+        )
         prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
 
         # Get the logits for the whole batch of conversations in parallel (efficiency win here)
         with torch.inference_mode():
-            logits = model(prompt_ids) # (B, T, V)
+            logits = model(prompt_ids, valid_token_mask=valid_token_mask) # (B, T, V)
 
         # Focus on the available answer on just the letters corresponding to choices
         # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
@@ -219,7 +224,10 @@ def run_chat_eval_suite(task_names, model, tokenizer, engine, autocast_ctx, *,
 def save_chat_eval_results(args, results, chatcore_metric_dict):
     if get_dist_info()[1] != 0:
         return None
+    eval_capacity = getattr(args, "eval_capacity", None)
     model_slug = f"{args.model_tag}_{args.source}_chat_{args.step:06d}"
+    if eval_capacity is not None:
+        model_slug = f"{model_slug}_ecap{eval_capacity:g}"
     output_csv_path = os.path.join(get_base_dir(), "chat_eval", f"{model_slug}.csv")
     os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
     with open(output_csv_path, "w", encoding="utf-8", newline="") as result_file:
@@ -246,6 +254,7 @@ def save_chat_eval_results(args, results, chatcore_metric_dict):
             "temperature": args.temperature,
             "top_k": args.top_k,
             "total_ut_steps": args.total_ut_steps,
+            **({"eval_capacity": eval_capacity} if eval_capacity is not None else {}),
             **chatcore_metric_dict,
         }
         with wandb.init(project=args.wandb_project, name=args.run or model_slug, config=vars(args)) as wandb_run:
@@ -284,6 +293,7 @@ if __name__ == "__main__":
     parser.add_argument('--run', type=str, default=None, help="W&B run name (default: checkpoint name; 'dummy' disables uploads)")
     parser.add_argument('--wandb-project', type=str, default='nano-moe-sft', help='W&B project for evaluation results')
     parser.add_argument('--wandb-api-key-file', type=str, default=None, help='Optional W&B API key file')
+    parser.add_argument('--eval-capacity', type=float, default=None, help='Override MoE eval capacity for nanochat checkpoints')
     parser.add_argument('--loop', dest='total_ut_steps', type=int, default=None, help='Override the checkpoint Universal Transformer loop count')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
     parser.add_argument(
@@ -320,12 +330,15 @@ if __name__ == "__main__":
         model_tag=args.model_tag,
         step=args.step,
         total_ut_steps=args.total_ut_steps,
+        eval_capacity=args.eval_capacity,
         kappa_bias_fill_value=args.kappa_bias_fill_value,
         kappa_scale_fill_value=args.kappa_scale_fill_value,
     )
     args.total_ut_steps = model.config.total_ut_steps
     if args.total_ut_steps > 1:
         print0(f"Loops = {args.total_ut_steps}")
+    if args.eval_capacity is not None:
+        print0(f"Overriding eval_capacity to {args.eval_capacity:g}")
     engine = Engine(model, tokenizer)
 
     # Get the tasks to evaluate on

@@ -164,7 +164,7 @@ def batch_sequences_lm(tokenizer, prompts):
 
 
 @torch.inference_mode()
-def forward_model(model, input_ids, device=None, profile=None):
+def forward_model(model, input_ids, device=None, profile=None, valid_token_mask=None):
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
@@ -174,7 +174,10 @@ def forward_model(model, input_ids, device=None, profile=None):
 
     _cuda_sync_if_needed(device, profile_enabled)
     start_time = time.perf_counter() if profile_enabled else None
-    outputs = model(input_ids)
+    if valid_token_mask is not None:
+        outputs = model(input_ids, valid_token_mask=valid_token_mask)
+    else:
+        outputs = model(input_ids)
     _cuda_sync_if_needed(device, profile_enabled)
     if profile_enabled:
         profile['model_forward'] += time.perf_counter() - start_time
@@ -266,13 +269,23 @@ def evaluate_example_details(idx, model, tokenizer, data, device, task_meta, pro
     start_time = time.perf_counter() if profile_enabled else None
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
     input_ids = stack_sequences(tokens, pad_token_id)
+    valid_token_mask = torch.zeros(input_ids.shape, dtype=torch.bool)
+    for i, x in enumerate(tokens):
+        valid_token_mask[i, :len(x)] = True
     input_ids = input_ids.to(device)
+    valid_token_mask = valid_token_mask.to(device)
     if profile_enabled:
         profile['stack'] += time.perf_counter() - start_time
 
     # Forward the model, get the autoregressive loss and argmax prediction at each token
     start_time = time.perf_counter() if profile_enabled else None
-    losses, predictions = forward_model(model, input_ids, device=device, profile=profile)
+    losses, predictions = forward_model(
+        model,
+        input_ids,
+        device=device,
+        profile=profile,
+        valid_token_mask=valid_token_mask,
+    )
     if profile_enabled:
         profile['forward'] += time.perf_counter() - start_time
 

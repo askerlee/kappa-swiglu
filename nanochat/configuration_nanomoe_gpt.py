@@ -50,7 +50,7 @@ class GPTConfig:
         router_z_loss_weight: float = 1e-5,  # Much smaller than the setting used in ST-MoE (see page 8 eq. 6)
         router_z_loss_input_grad_scale: float = 0.1,  # scale down gradients to router input when computing router z loss.
         train_capacity: float = 1,      # slightly smaller than 1.25, the default setting from ST-MoE (see top of page 6)
-        eval_capacity: float = 3.0,     # 3.0 leads slightly better performance than 2.0 on CORE.
+        eval_capacity: float = 8.0,     # 8.0 leads to better performance than 2.0 on CORE and ChatCORE, etc.
         min_capacity: int = 4,  # minimum batch size to send to any single expert
         moe_layer_stride: int = 1,  # one in every stride layers are converted to an MoE
         moe_start_layer: int = 2,  # layer index to start using MoE layers, if n_exp > 1

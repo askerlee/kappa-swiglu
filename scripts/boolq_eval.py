@@ -43,7 +43,7 @@ class ModelWrapper:
         self.model = model
         self.max_seq_len = max_seq_len
 
-    def __call__(self, input_ids, targets=None, loss_reduction='mean'):
+    def __call__(self, input_ids, targets=None, loss_reduction='mean', valid_token_mask=None):
         logits = self.model(input_ids).logits
         if targets is None:
             return logits

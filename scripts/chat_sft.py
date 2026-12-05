@@ -163,6 +163,7 @@ parser.add_argument("--use-aux-free-load-balancing", type=str2bool, nargs='?', c
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=150, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
+parser.add_argument("--eval-capacity", type=float, default=None, help="override MoE eval capacity for the loaded checkpoint")
 parser.add_argument("--chat-eval-task-name", type=str, default=None, help="chat eval task name(s); default = all tasks. Use | to split multiple tasks.")
 parser.add_argument("--chat-eval-temperature", type=float, default=0.0, help="temperature for generative chat eval")
 parser.add_argument("--chat-eval-max-new-tokens", type=int, default=512, help="max new tokens for generative chat eval")
@@ -264,6 +265,7 @@ model, tokenizer, meta = load_model(
     model_tag=args.model_tag,
     step=args.model_step,
     total_ut_steps=args.total_ut_steps,
+    eval_capacity=args.eval_capacity,
     ut_everypass_ntp=args.ut_everypass_ntp,
     ut_detach=args.ut_detach,
     loss_recompute_backward=args.loss_recompute_backward,
@@ -274,6 +276,8 @@ model, tokenizer, meta = load_model(
     constant_kappa_bias_dense_layers=args.constant_kappa_dense_layers,
     refresh_kappa_param_references=False,
 )
+if args.eval_capacity is not None:
+    print0(f"Overriding eval_capacity to {args.eval_capacity:g}")
 model.set_kappa_training_phase(True)
 if getattr(model.config, "swiglu_norm_reg", None) == "normbalanceloss":
     model.config.swiglu_norm_reg = None

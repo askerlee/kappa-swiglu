@@ -20,7 +20,7 @@ Examples:
     python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
 
     # Override MoE expert eval capacity at inference time
-    python -m scripts.base_eval --model-tag d24 --eval-capacity=2.0
+    python -m scripts.base_eval --model-tag d24 --eval-capacity=8.0
 """
 import os
 import csv
@@ -53,7 +53,7 @@ class ModelWrapper:
         self.model = model
         self.max_seq_len = max_seq_len
 
-    def __call__(self, input_ids, targets=None, loss_reduction='mean'):
+    def __call__(self, input_ids, targets=None, loss_reduction='mean', valid_token_mask=None):
         logits = self.model(input_ids).logits
         if targets is None:
             return logits
