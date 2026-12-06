@@ -131,10 +131,10 @@ parser.add_argument("--warmup-ratio", type=float, default=0.01, help="ratio of S
 parser.add_argument("--warmdown-ratio", type=float, default=0.2, help="ratio of SFT progress used for linear LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as a fraction of the peak SFT LR")
 parser.add_argument("--kappa-lr-max-scale",
-                    dest="kappa_lr_max_scale", type=float, default=0.1,
+                    dest="kappa_lr_max_scale", type=float, default=0.5,
                     help="peak LR scale factor for kappa_bias params after warming from 0 before annealing to --kappa-lr-final-scale")
 parser.add_argument("--kappa-lr-final-scale",
-                    dest="kappa_lr_final_scale", type=float, default=0.005,
+                    dest="kappa_lr_final_scale", type=float, default=0.1,
                     help="final LR scale factor for kappa_bias params after warming from 0 to --kappa-lr-max-scale")
 parser.add_argument("--kappa-delay-start-iterations", type=int, default=0,
                     help="number of initial iterations to keep kappa parameter LR at 0 before warmup")
@@ -776,10 +776,10 @@ def get_kappa_lr_scale(optimizer, step, num_iterations):
             )
     return 1.0
 
-# Momentum scheduler for Muon optimizer
+# Momentum scheduler for matrix optimizers
 def get_muon_momentum(it):
     frac = min(it / 300, 1)
-    momentum = (1 - frac) * 0.85 + frac * 0.95
+    momentum = (1 - frac) * 0.80 + frac * 0.85
     return momentum
 
 # Weight decay scheduler for Muon optimizer (linear to zero over the course of training)
@@ -1144,7 +1144,7 @@ while True:
             group["lr"] = group.get("base_lr", group["initial_lr"]) * lrm * kappa_lr_scale
         else:
             group["lr"] = group["initial_lr"] * lrm
-        if group['kind'] in ('muon', 'muonh'):
+        if group['kind'] in ('muon', 'muonh', 'aurora'):
             group["momentum"] = muon_momentum
         if group['kind'] == 'muon':
             group["weight_decay"] = muon_weight_decay

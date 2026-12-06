@@ -942,7 +942,7 @@ def get_resume_kappa_lr_scale(step, resume_step, warmup_steps):
         return 1.0
     return float(step >= resume_step + warmup_steps)
 
-# Momentum scheduler for Muon optimizer
+# Momentum scheduler for matrix optimizers
 def get_muon_momentum(it):
     frac = min(it / 300, 1)
     momentum = (1 - frac) * 0.85 + frac * 0.95
@@ -1815,7 +1815,7 @@ while True:
                     param.grad = None
         else:
             group["lr"] = group["initial_lr"] * lrm
-        if group['kind'] in ('muon', 'muonh'):
+        if group['kind'] in ('muon', 'muonh', 'aurora'):
             group["momentum"] = muon_momentum
         group["weight_decay"] = get_weight_decay(group["initial_weight_decay"], step, num_iterations)
     orig_model.update_aux_free_load_balancing()
