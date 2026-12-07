@@ -1851,7 +1851,7 @@ while True:
                     param.grad = None
         else:
             group["lr"] = group["initial_lr"] * lrm
-        if group['kind'] in ('muon', 'muonh', 'aurora'):
+        if group['kind'] in ('muon', 'muonh'):
             group["momentum"] = muon_momentum
         group["weight_decay"] = get_weight_decay(group["initial_weight_decay"], step, num_iterations)
     orig_model.update_aux_free_load_balancing()
