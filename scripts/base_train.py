@@ -318,7 +318,9 @@ parser.add_argument("--head-dim", type=int, default=128, help="target head dimen
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="LLLL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
 # Qwen4 Per-Layer Embedding (PLE) hashed n-gram module (optional, disabled by default)
-parser.add_argument("--ple-layer-ids", type=str, default=None, help="comma-separated 0-indexed layer ids with Qwen4 PLE n-gram modules (e.g. '1,5'; empty disables)")
+parser.add_argument("--use-ple-ngram", type=str2bool, nargs='?', const=True, default=False,
+                    help="enable Qwen4 Per-Layer Embedding (PLE) hashed n-gram modules")
+parser.add_argument("--ple-layer-ids", type=str, default="1", help="comma-separated 0-indexed layer ids with Qwen4 PLE n-gram modules when --use-ple-ngram is enabled (default: '1')")
 parser.add_argument("--ple-embed-dim", type=int, default=None, help="total concatenated n-gram embedding dimension per PLE layer (default: model_dim)")
 parser.add_argument("--ple-conv-kernel-size", type=int, default=4, help="kernel size of the PLE dilated depthwise causal convolution")
 parser.add_argument("--ngram-size", type=int, default=3, help="largest token n-gram order represented by PLE (orders 2..N)")
@@ -617,7 +619,7 @@ def _parse_ple_layer_ids(raw):
         return []
     return [int(token.strip()) for token in raw.split(",") if token.strip()]
 
-parsed_ple_layer_ids = _parse_ple_layer_ids(args.ple_layer_ids)
+parsed_ple_layer_ids = _parse_ple_layer_ids(args.ple_layer_ids) if args.use_ple_ngram else []
 ple_eos_token_id = tokenizer.get_bos_token_id() if parsed_ple_layer_ids else None
 
 def build_model_meta(depth):
