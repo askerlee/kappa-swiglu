@@ -779,7 +779,7 @@ def get_kappa_lr_scale(optimizer, step, num_iterations):
 # Momentum scheduler for matrix optimizers
 def get_muon_momentum(it):
     frac = min(it / 300, 1)
-    momentum = (1 - frac) * 0.80 + frac * 0.85
+    momentum = (1 - frac) * 0.85 + frac * 0.95
     return momentum
 
 # Weight decay scheduler for Muon optimizer (linear to zero over the course of training)
