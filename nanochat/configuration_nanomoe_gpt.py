@@ -75,6 +75,16 @@ class GPTConfig:
         activation_offload: bool = False,
         loss_chunk_tokens: int | None = None,
         loss_recompute_backward: bool = False,
+        # Qwen4 Per-Layer Embedding (PLE) hashed n-gram module (optional, disabled by default)
+        ple_layer_ids: list[int] | None = None,
+        ple_embed_dim: int | None = None,
+        ple_conv_kernel_size: int = 4,
+        ngram_size: int = 3,
+        heads_per_ngram: int = 8,
+        ngram_vocab_size_base: int = 65536,
+        make_ngram_vocab_size_divisible_by: int = 128,
+        ple_seed: int = 1234,
+        ple_eos_token_id: int | None = None,
         debug: bool = False,
         **kwargs,
     ):        
@@ -209,5 +219,44 @@ class GPTConfig:
             raise ValueError("activation_checkpointing and activation_offload are mutually exclusive")
         self.loss_chunk_tokens = None if loss_chunk_tokens is None else int(loss_chunk_tokens)
         self.loss_recompute_backward = bool(loss_recompute_backward)
+        self.ple_layer_ids = (
+            [] if ple_layer_ids is None else sorted(set(int(layer_id) for layer_id in ple_layer_ids))
+        )
+        self.ple_embed_dim = self.n_embd if ple_embed_dim is None else int(ple_embed_dim)
+        self.ple_conv_kernel_size = int(ple_conv_kernel_size)
+        self.ngram_size = int(ngram_size)
+        self.heads_per_ngram = int(heads_per_ngram)
+        self.ngram_vocab_size_base = int(ngram_vocab_size_base)
+        self.make_ngram_vocab_size_divisible_by = int(make_ngram_vocab_size_divisible_by)
+        self.ple_seed = int(ple_seed)
+        self.ple_eos_token_id = None if ple_eos_token_id is None else int(ple_eos_token_id)
+        if self.ple_layer_ids:
+            invalid_ple_layers = [
+                layer_id for layer_id in self.ple_layer_ids if not (0 <= layer_id < self.n_layer)
+            ]
+            if invalid_ple_layers:
+                raise ValueError(
+                    f"ple_layer_ids must contain 0-indexed ids in [0, {self.n_layer - 1}], "
+                    f"got {invalid_ple_layers}"
+                )
+            if self.ngram_size < 2:
+                raise ValueError(f"ngram_size must be >= 2 when PLE is enabled, got {self.ngram_size}")
+            if self.heads_per_ngram < 1:
+                raise ValueError(f"heads_per_ngram must be >= 1 when PLE is enabled, got {self.heads_per_ngram}")
+            ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+            if self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
+                raise ValueError(
+                    "ple_embed_dim must be positive and divisible by (ngram_size - 1) * heads_per_ngram: "
+                    f"{self.ple_embed_dim} % {ngram_heads} != 0"
+                )
+            if self.ple_conv_kernel_size < 1:
+                raise ValueError(f"ple_conv_kernel_size must be >= 1, got {self.ple_conv_kernel_size}")
+            if self.ngram_vocab_size_base < 2:
+                raise ValueError(f"ngram_vocab_size_base must be >= 2, got {self.ngram_vocab_size_base}")
+            if self.make_ngram_vocab_size_divisible_by < 1:
+                raise ValueError(
+                    "make_ngram_vocab_size_divisible_by must be >= 1, "
+                    f"got {self.make_ngram_vocab_size_divisible_by}"
+                )
         self.debug = debug
         

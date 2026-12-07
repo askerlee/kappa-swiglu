@@ -1140,9 +1140,282 @@ class MLP(nn.Module):
         x = self.c_proj(x)
         return x
 
+
+_PLE_MASK64 = (1 << 64) - 1
+_PLE_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
+_PLE_SPLITMIX_M1 = 0xBF58476D1CE4E5B9
+_PLE_SPLITMIX_M2 = 0x94D049BB133111EB
+_PLE_PRIME_1 = 10007
+
+
+def _splitmix64(value: int) -> int:
+    value = (value + _PLE_SPLITMIX_GAMMA) & _PLE_MASK64
+    value = ((value ^ (value >> 30)) * _PLE_SPLITMIX_M1) & _PLE_MASK64
+    value = ((value ^ (value >> 27)) * _PLE_SPLITMIX_M2) & _PLE_MASK64
+    return (value ^ (value >> 31)) & _PLE_MASK64
+
+
+def _build_ple_layer_multipliers(
+    unigram_vocab_size: int, ngram_size: int, ple_layer_index: int, seed: int
+) -> torch.Tensor:
+    max_long = (1 << 63) - 1
+    multiplier_max = max_long // max(unigram_vocab_size, 1)
+    half_bound = max(1, multiplier_max // 2)
+    base_seed = seed + _PLE_PRIME_1 * ple_layer_index
+    multipliers = []
+    for index in range(ngram_size):
+        value = (base_seed + _PLE_SPLITMIX_GAMMA * (index + 1)) & _PLE_MASK64
+        multipliers.append(2 * (_splitmix64(value) % half_bound) + 1)
+    return torch.tensor(multipliers, dtype=torch.long)
+
+
+def _is_prime(value: int) -> bool:
+    if value < 2:
+        return False
+    if value % 2 == 0:
+        return value == 2
+    for divisor in range(3, math.isqrt(value) + 1, 2):
+        if value % divisor == 0:
+            return False
+    return True
+
+
+def _find_nth_prime_after(start: int, count: int) -> int:
+    prime = start
+    for _ in range(count):
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+    return prime
+
+
+class Qwen4RMSNorm(nn.Module):
+    """Zero-centered RMSNorm used by Qwen4 PLE: `(1 + weight) * rmsnorm(x)`."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.zeros(hidden_size))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f32 = x.float()
+        out = x_f32 * torch.rsqrt(x_f32.pow(2).mean(-1, keepdim=True) + self.eps)
+        out = out * (1.0 + self.weight.float())
+        return out.to(dtype=x.dtype)
+
+
+class Qwen4NGramEmbedding(nn.Module):
+    """Hashed multi-head token n-gram embedding table from Qwen4-Exp / Qwen4-MoE PLE."""
+
+    def __init__(self, config, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.ngram_size = config.ngram_size
+        self.context_len = self.ngram_size - 1
+        self.heads_per_ngram = config.heads_per_ngram
+        self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        self.ple_layer_index = ple_layer_index
+        self.unigram_vocab_size = config.vocab_size
+        self.ngram_vocab_size_base = config.ngram_vocab_size_base
+        self.seed = config.ple_seed
+        self.boundary_token_id = config.ple_eos_token_id
+        head_dim_per_ngram = embedding_dim // self.ngram_heads
+
+        self.head_vocab_sizes = []
+        self.head_offsets = []
+        self.total_vocab_size = 0
+        for head_idx in range(self.ngram_heads):
+            global_head_idx = self.ple_layer_index * self.ngram_heads + head_idx
+            size = _find_nth_prime_after(self.ngram_vocab_size_base - 1, global_head_idx + 1)
+            self.head_vocab_sizes.append(size)
+            self.head_offsets.append(self.total_vocab_size)
+            self.total_vocab_size += size
+
+        self.register_buffer(
+            "layer_multipliers",
+            torch.empty(self.ngram_size, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "ngram_heads_vocab_sizes",
+            torch.empty(self.ngram_heads, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "ngram_heads_offsets",
+            torch.empty(self.ngram_heads, dtype=torch.long),
+            persistent=False,
+        )
+        ngram_vocab_divisor = config.make_ngram_vocab_size_divisible_by
+        padded_vocab_size = math.ceil(self.total_vocab_size / ngram_vocab_divisor) * ngram_vocab_divisor
+        self.ngram_embedding = nn.Embedding(padded_vocab_size, head_dim_per_ngram)
+        if self.layer_multipliers.device.type != "meta":
+            self.init_buffers(device=self.layer_multipliers.device)
+
+    @torch.no_grad()
+    def init_buffers(self, device=None):
+        if device is None:
+            device = self.ngram_embedding.weight.device
+        self.layer_multipliers.copy_(
+            _build_ple_layer_multipliers(
+                self.unigram_vocab_size, self.ngram_size, self.ple_layer_index, self.seed
+            ).to(device=device)
+        )
+        self.ngram_heads_vocab_sizes.copy_(
+            torch.tensor(self.head_vocab_sizes, dtype=torch.long, device=device)
+        )
+        self.ngram_heads_offsets.copy_(
+            torch.tensor(self.head_offsets, dtype=torch.long, device=device)
+        )
+
+    def _shift_right_ignore_boundary(self, token_ids: torch.Tensor, shift: int) -> torch.Tensor:
+        if shift == 0:
+            return token_ids
+        batch_size, seq_len = token_ids.shape
+        positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
+        source_positions = positions - shift
+        gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
+        shifted = token_ids.gather(dim=1, index=gather_positions)
+        if self.boundary_token_id is not None:
+            boundary_positions = torch.where(token_ids == self.boundary_token_id, positions, -1)
+            previous_boundary_inclusive = torch.cummax(boundary_positions, dim=1).values
+            previous_boundary = torch.cat(
+                [boundary_positions.new_full((batch_size, 1), -1), previous_boundary_inclusive[:, :-1]],
+                dim=1,
+            )
+            segment_start = previous_boundary + 1
+            position_in_segment = positions.unsqueeze(0) - segment_start
+            valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
+            pad_id = self.boundary_token_id
+        else:
+            valid = (source_positions.unsqueeze(0) >= 0).expand(batch_size, -1)
+            pad_id = 0
+        return torch.where(valid, shifted, token_ids.new_full((), pad_id))
+
+    def forward(self, input_ids: torch.Tensor, kv_cache=None, cache_layer_idx=None) -> torch.Tensor:
+        input_ids = input_ids.long()
+        pad_id = self.boundary_token_id if self.boundary_token_id is not None else 0
+        if kv_cache is not None:
+            key = self.layer_idx if cache_layer_idx is None else cache_layer_idx
+            previous_context = kv_cache.get_ple_ngram_state(
+                key, input_ids.shape[0], self.context_len, pad_id, input_ids.device
+            )
+            token_history = torch.cat([previous_context, input_ids], dim=-1)
+            kv_cache.set_ple_ngram_state(key, token_history[:, -self.context_len:].detach())
+        else:
+            previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), pad_id)
+            token_history = torch.cat([previous_context, input_ids], dim=-1)
+
+        shifted_tokens = [
+            self._shift_right_ignore_boundary(token_history, shift)
+            for shift in range(self.ngram_size)
+        ]
+
+        blocks = []
+        for ngram in range(2, self.ngram_size + 1):
+            start_idx = (ngram - 2) * self.heads_per_ngram
+            end_idx = start_idx + self.heads_per_ngram
+            mixed_ids = shifted_tokens[0] * self.layer_multipliers[0]
+            for position in range(1, ngram):
+                mixed_ids = torch.bitwise_xor(
+                    mixed_ids,
+                    shifted_tokens[position] * self.layer_multipliers[position],
+                )
+            head_vocab_sizes = self.ngram_heads_vocab_sizes[start_idx:end_idx]
+            head_offsets = self.ngram_heads_offsets[start_idx:end_idx]
+            ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
+            blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
+
+        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1]:]
+        return self.ngram_embedding(ngram_ids).flatten(-2)
+
+
+class Qwen4PLELayer(nn.Module):
+    """Qwen4 Per-Layer Embedding (PLE) module with hashed n-gram lookup, context gating,
+    and causal dilated depthwise convolution.
+    """
+
+    def __init__(self, config, layer_idx: int, ple_layer_index: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.hidden_size = config.n_embd
+        ple_embed_dim = config.ple_embed_dim
+        self.ple_embedding = Qwen4NGramEmbedding(config, ple_embed_dim, layer_idx, ple_layer_index)
+        conv_kernel_size = config.ple_conv_kernel_size
+        conv_dilation = config.ngram_size
+        self.short_conv_state_len = (conv_kernel_size - 1) * conv_dilation
+        self.key_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
+        self.value_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
+        self.norm_key = Qwen4RMSNorm(self.hidden_size, eps=1e-6)
+        self.norm_query = Qwen4RMSNorm(self.hidden_size, eps=1e-6)
+        self.norm_conv = Qwen4RMSNorm(self.hidden_size, eps=1e-6)
+        self.conv1d = nn.Conv1d(
+            self.hidden_size,
+            self.hidden_size,
+            kernel_size=conv_kernel_size,
+            groups=self.hidden_size,
+            dilation=conv_dilation,
+            bias=False,
+        )
+
+    def _short_conv(
+        self, hidden_states: torch.Tensor, kv_cache=None, cache_layer_idx=None
+    ) -> torch.Tensor:
+        x_t = hidden_states.transpose(1, 2)
+        if self.short_conv_state_len > 0:
+            if kv_cache is not None:
+                key = self.layer_idx if cache_layer_idx is None else cache_layer_idx
+                prev_state = kv_cache.get_ple_conv_state(
+                    key, x_t.shape[0], self.hidden_size, self.short_conv_state_len, x_t.device, x_t.dtype
+                )
+                x_padded = torch.cat([prev_state, x_t], dim=-1)
+                kv_cache.set_ple_conv_state(key, x_padded[:, :, -self.short_conv_state_len:].detach())
+            else:
+                x_padded = F.pad(x_t, (self.short_conv_state_len, 0))
+        else:
+            x_padded = x_t
+        out = F.conv1d(
+            x_padded,
+            self.conv1d.weight.to(dtype=x_padded.dtype),
+            bias=None,
+            dilation=self.conv1d.dilation[0],
+            groups=self.hidden_size,
+        )
+        out = F.silu(out)
+        return out.transpose(1, 2)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        kv_cache=None,
+        cache_layer_idx=None,
+        valid_token_mask=None,
+    ) -> torch.Tensor:
+        embeddings = self.ple_embedding(input_ids, kv_cache=kv_cache, cache_layer_idx=cache_layer_idx)
+        embeddings = embeddings.to(dtype=hidden_states.dtype)
+        key_normed = self.norm_key(self.key_proj(embeddings))
+        value = self.value_proj(embeddings)
+        query_normed = self.norm_query(hidden_states)
+        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated_value = torch.sigmoid(gate) * value
+        gated_value_normed = self.norm_conv(gated_value)
+        if valid_token_mask is not None:
+            mask = valid_token_mask.unsqueeze(-1).to(dtype=gated_value.dtype)
+            gated_value = gated_value * mask
+            gated_value_normed = gated_value_normed * mask
+        return gated_value + self._short_conv(
+            gated_value_normed, kv_cache=kv_cache, cache_layer_idx=cache_layer_idx
+        )
+
+
 class Block(nn.Module):
     def __init__(self, config, layer_idx, use_moe=False):
         super().__init__()
+        ple_layer_ids = getattr(config, 'ple_layer_ids', None) or []
+        ple_layer_index = ple_layer_ids.index(layer_idx) if layer_idx in ple_layer_ids else None
+        self.ple = Qwen4PLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
         self.attn = CausalSelfAttention(config, layer_idx)
         if use_moe:
             self.mlp = MOELayer(config, layer_idx)
@@ -1151,7 +1424,15 @@ class Block(nn.Module):
         else:
             self.mlp = MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, cache_layer_idx=None, advance_kv_cache=False, loss_accum=None, router_layer_idx=None, current_ut=0, valid_token_mask=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, cache_layer_idx=None, advance_kv_cache=False, loss_accum=None, router_layer_idx=None, current_ut=0, valid_token_mask=None, input_ids=None):
+        if self.ple is not None:
+            x = x + self.ple(
+                x,
+                input_ids,
+                kv_cache=kv_cache,
+                cache_layer_idx=cache_layer_idx,
+                valid_token_mask=valid_token_mask,
+            )
         x = x + self.attn(
             norm(x),
             ve,
@@ -2627,6 +2908,15 @@ class GPT(nn.Module):
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
+            if block.ple is not None:
+                block.ple.ple_embedding.init_buffers(device=self.transformer.wte.weight.device)
+                torch.nn.init.uniform_(block.ple.ple_embedding.ngram_embedding.weight, -s, s)
+                torch.nn.init.uniform_(block.ple.key_proj.weight, -s, s)
+                torch.nn.init.uniform_(block.ple.value_proj.weight, -s, s)
+                torch.nn.init.zeros_(block.ple.norm_key.weight)
+                torch.nn.init.zeros_(block.ple.norm_query.weight)
+                torch.nn.init.zeros_(block.ple.norm_conv.weight)
+                torch.nn.init.zeros_(block.ple.conv1d.weight)
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
@@ -2704,6 +2994,9 @@ class GPT(nn.Module):
             self.transformer.wte.to(dtype=torch.bfloat16)
             for ve in self.value_embeds.values():
                 ve.to(dtype=torch.bfloat16)
+            for block in self.transformer.h:
+                if block.ple is not None:
+                    block.ple.ple_embedding.ngram_embedding.to(dtype=torch.bfloat16)
 
         if self._should_refresh_kappa_param_references():
             self.refresh_kappa_param_references()
@@ -2772,7 +3065,13 @@ class GPT(nn.Module):
         nparams = sum(p.numel() for p in self.parameters())
         # Exclude non-matmul params: embeddings and per-layer scalars
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
+        ple_embeds_numel = sum(
+            block.ple.ple_embedding.ngram_embedding.weight.numel()
+            for block in self.transformer.h
+            if block.ple is not None
+        )
         nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
+                          ple_embeds_numel +
                           self.resid_lambdas.numel() + self.x0_lambdas.numel() +
                           self.ut_source_lambdas.numel())
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
@@ -2800,18 +3099,24 @@ class GPT(nn.Module):
         # Count each group separately (mirrors the grouping in setup_optimizers)
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
+        ple_embeds = sum(
+            block.ple.ple_embedding.ngram_embedding.weight.numel()
+            for block in self.transformer.h
+            if block.ple is not None
+        )
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
-        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
+        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters()) - ple_embeds
         scalars = (
             self.resid_lambdas.numel()
             + self.x0_lambdas.numel()
             + self.ut_source_lambdas.numel()
         )
-        total = wte + value_embeds + lm_head + transformer_matrices + scalars
+        total = wte + value_embeds + ple_embeds + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
             'wte': wte,
             'value_embeds': value_embeds,
+            'ple_embeds': ple_embeds,
             'lm_head': lm_head,
             'transformer_matrices': transformer_matrices,
             'scalars': scalars,
@@ -2828,6 +3133,8 @@ class GPT(nn.Module):
         seen = set()
         for name, param in self.named_parameters():
             if not (name.startswith('transformer.h.') or name.startswith('lm_head.')):
+                continue
+            if 'ple_embedding.ngram_embedding' in name:
                 continue
             pid = id(param)
             if pid in seen:
@@ -2898,6 +3205,7 @@ class GPT(nn.Module):
         moe_matrix_params = []
         moe_nonmatrix_params = []
         kappa_params = []
+        value_embeds_params = []
         seen_param_ids = set()
         param_names = {}
 
@@ -2928,6 +3236,10 @@ class GPT(nn.Module):
                     or name.startswith('mlp.kappa_scale')
                 ):
                     append_param(kappa_params, param, full_name)
+                elif name == 'ple.ple_embedding.ngram_embedding.weight':
+                    append_param(value_embeds_params, param, full_name)
+                elif name == 'ple.conv1d.weight':
+                    append_param(target_nonmatrix_params, param, full_name)
                 elif name == 'mlp.router.w_g.weight' and wg_optimizer == 'adamw':
                     append_param(target_nonmatrix_params, param, full_name)
                 elif not use_matrix_optimizer(param):
@@ -2936,7 +3248,6 @@ class GPT(nn.Module):
                     append_param(target_matrix_params, param, full_name)
         append_param(kappa_params, self.global_kappa_bias, 'global_kappa_bias')
         append_param(kappa_params, self.global_kappa_scale, 'global_kappa_scale')
-        value_embeds_params = []
         for param in self.value_embeds.parameters():
             append_param(value_embeds_params, param)
         embedding_params = []
@@ -2983,13 +3294,13 @@ class GPT(nn.Module):
                 params=kappa_params,
                 debug_param_names=[param_names[id(p)] for p in kappa_params],
                 lr=0.0,
-                base_lr=embedding_lr * dmodel_lr_scale,
+                base_lr=scalar_lr,
                 lr_scale_end=kappa_lr_final_scale,
                 lr_scale_max=kappa_lr_max_scale,
                 kappa_param_delay_start_iterations=kappa_param_delay_start_iterations,
                 lr_scale_warmup_iterations=kappa_lr_warmup_iterations,
-                betas=adam_betas,
-                eps=1e-10,
+                betas=(0.95, 0.98),
+                eps=1e-8,
                 weight_decay=0.01,
             )
         )
@@ -3069,6 +3380,17 @@ class GPT(nn.Module):
         x = self.transformer.wte(idx) # embed current token
         x = norm(x)
         token_x0 = x
+        ple_idx = idx
+        if (
+            getattr(self.config, 'ple_layer_ids', None)
+            and valid_token_mask is not None
+            and getattr(self.config, 'ple_eos_token_id', None) is not None
+        ):
+            ple_idx = torch.where(
+                valid_token_mask.bool(),
+                idx,
+                idx.new_full((), self.config.ple_eos_token_id),
+            )
         ve_placeholder = None
         last_block_idx = len(self.transformer.h) - 1
 
@@ -3120,6 +3442,7 @@ class GPT(nn.Module):
                     router_layer_idx=torch.as_tensor(i, device=x.device),
                     current_ut=current_ut,
                     valid_token_mask=valid_token_mask,
+                    input_ids=ple_idx,
                 )
                 if i == self.ut_source:
                     next_ut_source = x

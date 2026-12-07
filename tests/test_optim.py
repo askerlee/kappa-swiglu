@@ -784,6 +784,8 @@ def test_setup_optimizer_places_kappa_params_in_scaled_adamw_group():
     assert kappa_bias_group['lr'] == 0.0
     assert kappa_bias_group['initial_lr'] == kappa_bias_group['lr']
     assert kappa_bias_group['base_lr'] == 0.05  # default scalar_lr, matches resid/x0 scalar groups
+    assert kappa_bias_group['betas'] == (0.95, 0.98)
+    assert kappa_bias_group['eps'] == 1e-8
     assert kappa_bias_group['lr_scale_end'] == 1.0
     assert kappa_bias_group['lr_scale_warmup_iterations'] == 1000
 

@@ -101,10 +101,15 @@ class KVCache:
         self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         # Current sequence length per batch element (FA3 needs int32)
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        # Optional per-layer Qwen4 PLE n-gram and causal conv1d states (populated lazily)
+        self.ple_ngram_states = {}
+        self.ple_conv_states = {}
 
     def reset(self):
         """Reset cache to empty state."""
         self.cache_seqlens.zero_()
+        self.ple_ngram_states.clear()
+        self.ple_conv_states.clear()
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
@@ -113,6 +118,24 @@ class KVCache:
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
+
+    def get_ple_ngram_state(self, layer_idx, batch_size, context_len, pad_id, device):
+        state = self.ple_ngram_states.get(layer_idx)
+        if state is None:
+            return torch.full((batch_size, context_len), pad_id, dtype=torch.long, device=device)
+        return state
+
+    def set_ple_ngram_state(self, layer_idx, state):
+        self.ple_ngram_states[layer_idx] = state
+
+    def get_ple_conv_state(self, layer_idx, batch_size, hidden_size, state_len, device, dtype):
+        state = self.ple_conv_states.get(layer_idx)
+        if state is None:
+            return torch.zeros((batch_size, hidden_size, state_len), dtype=dtype, device=device)
+        return state.to(dtype=dtype)
+
+    def set_ple_conv_state(self, layer_idx, state):
+        self.ple_conv_states[layer_idx] = state
 
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
@@ -130,6 +153,14 @@ class KVCache:
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
+        self.ple_ngram_states = {
+            layer_idx: state.expand(self.batch_size, -1).clone()
+            for layer_idx, state in other.ple_ngram_states.items()
+        }
+        self.ple_conv_states = {
+            layer_idx: state.expand(self.batch_size, -1, -1).clone()
+            for layer_idx, state in other.ple_conv_states.items()
+        }
 
 # -----------------------------------------------------------------------------
 @torch.inference_mode()

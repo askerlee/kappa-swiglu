@@ -66,6 +66,10 @@ def cast_model_parameters(model, dtype, embedding_dtype=None):
             model.transformer.wte.to(dtype=embedding_dtype)
             for value_embed in model.value_embeds.values():
                 value_embed.to(dtype=embedding_dtype)
+            for block in model.transformer.h:
+                ple = getattr(block, "ple", None)
+                if ple is not None:
+                    ple.ple_embedding.ngram_embedding.to(dtype=embedding_dtype)
 
 
 class ColoredFormatter(logging.Formatter):

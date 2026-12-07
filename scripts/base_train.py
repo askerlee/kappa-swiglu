@@ -317,6 +317,15 @@ parser.add_argument("--aspect-ratio", type=int, default=96, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="LLLL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+# Qwen4 Per-Layer Embedding (PLE) hashed n-gram module (optional, disabled by default)
+parser.add_argument("--ple-layer-ids", type=str, default=None, help="comma-separated 0-indexed layer ids with Qwen4 PLE n-gram modules (e.g. '1,5'; empty disables)")
+parser.add_argument("--ple-embed-dim", type=int, default=None, help="total concatenated n-gram embedding dimension per PLE layer (default: model_dim)")
+parser.add_argument("--ple-conv-kernel-size", type=int, default=4, help="kernel size of the PLE dilated depthwise causal convolution")
+parser.add_argument("--ngram-size", type=int, default=3, help="largest token n-gram order represented by PLE (orders 2..N)")
+parser.add_argument("--heads-per-ngram", type=int, default=8, help="number of independently hashed embedding heads per n-gram order")
+parser.add_argument("--ngram-vocab-size-base", type=int, default=65536, help="lower bound for distinct prime vocab sizes per PLE n-gram head")
+parser.add_argument("--make-ngram-vocab-size-divisible-by", type=int, default=128, help="divisor used to pad each PLE combined n-gram embedding table")
+parser.add_argument("--ple-seed", type=int, default=1234, help="seed for deterministic per-layer PLE n-gram hash multipliers")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -600,6 +609,17 @@ if auto_loss_chunk_tokens:
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
+def _parse_ple_layer_ids(raw):
+    if raw is None:
+        return []
+    raw = str(raw).strip()
+    if not raw or raw.lower() == "none":
+        return []
+    return [int(token.strip()) for token in raw.split(",") if token.strip()]
+
+parsed_ple_layer_ids = _parse_ple_layer_ids(args.ple_layer_ids)
+ple_eos_token_id = tokenizer.get_bos_token_id() if parsed_ple_layer_ids else None
+
 def build_model_meta(depth):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
@@ -609,6 +629,11 @@ def build_model_meta(depth):
     model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
     # 1024 // 128 = 8 heads
     num_heads = model_dim // args.head_dim
+    ple_layer_ids = (
+        parsed_ple_layer_ids
+        if depth == args.depth
+        else [layer_id for layer_id in parsed_ple_layer_ids if 0 <= layer_id < depth]
+    )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, total_ut_steps=args.total_ut_steps,
@@ -650,6 +675,15 @@ def build_model_meta(depth):
         activation_offload=args.activation_offload,
         loss_chunk_tokens=resolved_loss_chunk_tokens,
         loss_recompute_backward=args.loss_recompute_backward,
+        ple_layer_ids=ple_layer_ids,
+        ple_embed_dim=args.ple_embed_dim,
+        ple_conv_kernel_size=args.ple_conv_kernel_size,
+        ngram_size=args.ngram_size,
+        heads_per_ngram=args.heads_per_ngram,
+        ngram_vocab_size_base=args.ngram_vocab_size_base,
+        make_ngram_vocab_size_divisible_by=args.make_ngram_vocab_size_divisible_by,
+        ple_seed=args.ple_seed,
+        ple_eos_token_id=ple_eos_token_id,
         debug=args.debug
     )
     with torch.device("meta"):
