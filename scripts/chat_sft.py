@@ -1197,6 +1197,8 @@ while True:
             "train/kappa_slope_l2_loss_step": scalar_loss_to_item(losses['kappa_slope_l2_loss']),
             "train/kappa_scale_l2_norm_step": scalar_loss_to_item(losses['kappa_scale_l2_norm'].mean()),
             "train/kappa_bias_l2_norm_step": scalar_loss_to_item(losses['kappa_bias_l2_norm'].mean()),
+            "train/kappa_center_mean_step": scalar_loss_to_item(losses['kappa_center_mean'].mean()),
+            "train/kappa_center_abs_mean_step": scalar_loss_to_item(losses['kappa_center_abs_mean'].mean()),
             "train/kappa_slope_scale_abs_mean_step": scalar_loss_to_item(losses['kappa_slope_scale_abs_mean'].mean()),
             "train/kappa_slope_scale_abs_top5p_mean_step": scalar_loss_to_item(losses['kappa_slope_scale_abs_top5p_mean'].mean()),
             "train/kappa_slope_scale_abs_bottom5p_mean_step": scalar_loss_to_item(losses['kappa_slope_scale_abs_bottom5p_mean'].mean()),

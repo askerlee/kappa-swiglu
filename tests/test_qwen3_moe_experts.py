@@ -2147,7 +2147,7 @@ def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch
         moe_start_layer=1,
         moe_layer_stride=1,
         n_exp=3,
-        n_embd=8,
+        n_embd=32,
         n_head=2,
         vocab_size=32,
         sequence_len=8,
@@ -2170,7 +2170,7 @@ def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch
         scale_param.copy_(torch.linspace(0.4, 0.9, scale_param.numel()).view_as(scale_param))
         center_param.copy_(torch.linspace(0.5, 1.2, center_param.numel()).view_as(center_param))
 
-    raw_gate = torch.randn(3, 4, 32)
+    raw_gate = torch.randn(3, 4, 4 * config.n_embd)
     scores = torch.rand(3, 4) + 0.5
     experts.train()
     train_out = experts._apply_kappa_slope_scaled_activation(
@@ -2210,6 +2210,18 @@ def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch
         else reloaded.transformer.h[1].mlp.experts.kappa_center
     )
     assert torch.all(reloaded_center == 0)
+
+    # Monitoring stats: kappa_center_mean vs kappa_center_abs_mean distinguish negative centers.
+    if granularity == 'per-gate':
+        with torch.no_grad():
+            experts.kappa_center.copy_(torch.tensor([[-1.0, 0.5, 2.0]]))
+        stats_manager = MOEManager()
+        stats_manager.collect_load_balancing_stats = True
+        monkeypatch.setattr('nanochat.gpt.MANAGER', stats_manager)
+        idx = torch.randint(0, config.vocab_size, (2, 4))
+        _, losses = model(idx, idx)
+        torch.testing.assert_close(losses['kappa_center_mean'].mean(), torch.tensor(0.5))
+        torch.testing.assert_close(losses['kappa_center_abs_mean'].mean(), torch.tensor(3.5 / 3.0))
 
 
 def test_kappa_slopes_match_tanh_formula_for_dense_and_moe(monkeypatch):

@@ -234,7 +234,7 @@ def _diagnostic_to_cpu(value: torch.Tensor) -> torch.Tensor:
 
 @torch._dynamo.disable
 @torch.no_grad()
-def _update_kappa_l2_norm_stats(bias, scale=None):
+def _update_kappa_l2_norm_stats(bias, scale=None, center=None):
     if not MANAGER.collect_load_balancing_stats:
         return
     for name, value in (
@@ -246,6 +246,10 @@ def _update_kappa_l2_norm_stats(bias, scale=None):
         else:
             norm_value = value.detach().float().square().mean()
         MANAGER.add(name, _diagnostic_to_cpu(norm_value))
+    if center is not None and center.numel() > 0:
+        center_f = center.detach().float()
+        MANAGER.add('kappa_center_mean', _diagnostic_to_cpu(center_f.mean()))
+        MANAGER.add('kappa_center_abs_mean', _diagnostic_to_cpu(center_f.abs().mean()))
 
 
 def _mean_extreme_percentile_per_row(
@@ -2443,6 +2447,7 @@ class Qwen3MLPExperts(nn.Module):
                     _update_kappa_l2_norm_stats(
                         kappa_bias,
                         scale=self._materialize_kappa_scale(kappa_slot) if self.use_kappa_scale_param else None,
+                        center=self._materialize_kappa_center(kappa_slot) if self.use_kappa_center_param else None,
                     )
             scaled_selected_gate_scores = scale_grad(
                 selected_gate_scores,
@@ -3844,6 +3849,10 @@ class GPT(nn.Module):
                     layer_idx = kappa_layer_indices[stats_idx % len(kappa_layer_indices)]
                     metric_name = f'{name}_{layer_idx}'
                     losses[metric_name] = losses.get(metric_name, 0.0) + value.item() / self.total_ut_steps
+        for name in ('kappa_center_mean', 'kappa_center_abs_mean'):
+            values = MANAGER.aggregate(name)
+            MANAGER.reset(name)
+            losses[name] = values.detach() if values is not None else torch.zeros(())
         implicit_gate_proj_bias_layer_to_stats_idx = {
             layer_idx: stats_idx for stats_idx, layer_idx in enumerate(implicit_gate_proj_bias_layer_indices)
         }
