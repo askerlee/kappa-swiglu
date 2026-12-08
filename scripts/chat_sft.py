@@ -1140,7 +1140,7 @@ while True:
     muon_momentum = get_muon_momentum(step)
     muon_weight_decay = get_weight_decay(progress, weight_decay_scaled)
     for group in optimizer.param_groups:
-        if group.get("name") == "kappa_params" and group.get("kind") == "adamw":
+        if group.get("name") in ("kappa_params", "kappa_center_params") and group.get("kind") == "adamw":
             group["lr"] = group.get("base_lr", group["initial_lr"]) * lrm * kappa_lr_scale
         else:
             group["lr"] = group["initial_lr"] * lrm

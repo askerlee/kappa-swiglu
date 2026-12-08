@@ -273,9 +273,13 @@ class GateBiasStatsCollector:
             gate_base.dtype,
             gate_base.device,
         )
+        kappa_center = experts._materialize_kappa_center_for_eval(
+            gate_base.dtype,
+            gate_base.device,
+        )
         router_score = expert_gate_scores.unsqueeze(-1)
         if experts.kappa_input in {"top_logits", "router_probs"}:
-            slope_input = kappa_bias.unsqueeze(1) + router_score * kappa_scale.unsqueeze(1)
+            slope_input = kappa_bias.unsqueeze(1) + (router_score - kappa_center.view(-1, 1, 1)) * kappa_scale.unsqueeze(1)
         else:
             slope_input = router_score * kappa_bias.unsqueeze(1)
         max_scale = experts.kappa_slope_max_scale.to(device=gate_base.device, dtype=gate_base.dtype)

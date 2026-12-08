@@ -789,6 +789,25 @@ def test_setup_optimizer_places_kappa_params_in_scaled_adamw_group():
     assert kappa_bias_group['lr_scale_end'] == 1.0
     assert kappa_bias_group['lr_scale_warmup_iterations'] == 1000
 
+    kappa_center_params = {
+        param
+        for name, param in model.named_parameters()
+        if 'kappa_center' in name
+    }
+    kappa_center_group = next(
+        group for group in optimizer.param_groups
+        if group.get('name') == 'kappa_center_params'
+    )
+    assert kappa_center_params
+    assert set(kappa_center_group['params']) == kappa_center_params
+    assert kappa_center_group['kind'] == 'adamw'
+    assert kappa_center_group['weight_decay'] == 0.0
+    assert kappa_center_group['base_lr'] == 0.05
+    assert kappa_center_group['betas'] == (0.95, 0.98)
+    assert kappa_center_group['eps'] == 1e-8
+    assert kappa_center_group['lr_scale_end'] == 1.0
+    assert kappa_center_group['lr_scale_warmup_iterations'] == 1000
+
 
 def test_kappa_bias_optimizer_updates_residual_task_slots():
     config = GPTConfig(

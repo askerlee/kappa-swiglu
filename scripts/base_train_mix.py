@@ -2167,7 +2167,7 @@ while True:
     for group in optimizer.param_groups:
         if "active_kappa_slot" in group:
             group["active_kappa_slot"] = int(is_chat_sft_step)
-        if group.get("name") == "kappa_params" and group['kind'] == 'adamw':
+        if group.get("name") in ("kappa_params", "kappa_center_params") and group['kind'] == 'adamw':
             resume_kappa_lr_scale = get_resume_kappa_lr_scale(
                 step, args.resume_from_step, args.resume_lr_warmup_steps
             )

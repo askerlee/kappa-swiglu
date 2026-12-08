@@ -2109,26 +2109,107 @@ def test_kappa_slope_l2_uses_valid_pre_transform_values(kappa_input, empty_mask)
         mask.zero_()
     bias = experts._materialize_kappa_bias()
     scale = None if experts._get_kappa_scale_parameter() is None else experts._materialize_kappa_scale()
+    center = None if experts._get_kappa_center_parameter() is None else experts._materialize_kappa_center()
     accum = MOEManager()
     experts._apply_kappa_slope_scaled_activation(
-        raw_gate, bias, scores, kappa_scale=scale, loss_accum=accum,
+        raw_gate, bias, scores, kappa_scale=scale, kappa_center=center, loss_accum=accum,
         valid_score_mask=mask,
     )
     conditioning = scores.unsqueeze(-1)
     if kappa_input == 'constant':
         slope = bias.unsqueeze(1) * conditioning
     else:
-        slope = bias.unsqueeze(1) + scale.unsqueeze(1) * conditioning
+        slope = bias.unsqueeze(1) + scale.unsqueeze(1) * (conditioning - center.view(-1, 1, 1))
     slope = slope.expand_as(raw_gate)
     expected = slope[mask].square().sum() / max(int(mask.sum()) * raw_gate.size(-1), 1)
     loss = accum.aggregate('kappa_slope_l2_loss')
     torch.testing.assert_close(loss, expected)
     loss.backward()
+    if experts.kappa_center is not None:
+        assert experts.kappa_center.grad is None
     experts.eval()
     experts._apply_kappa_slope_scaled_activation(
         raw_gate.detach(), bias.detach(), scores.detach(), loss_accum=accum,
     )
     torch.testing.assert_close(accum.aggregate('kappa_slope_l2_loss'), loss)
+
+
+@pytest.mark.parametrize('granularity,expected_shape', [
+    ('per-gate', (1, 3)),
+    ('per-expert', (1, 3)),
+    ('per-layer', (1, 1)),
+    ('global', (1, 1)),
+])
+def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch, granularity, expected_shape):
+    monkeypatch.setattr('nanochat.gpt.MANAGER', MOEManager())
+    config = GPTConfig(
+        n_layer=2,
+        moe_start_layer=1,
+        moe_layer_stride=1,
+        n_exp=3,
+        n_embd=8,
+        n_head=2,
+        vocab_size=32,
+        sequence_len=8,
+        use_kappa_swiglu=True,
+        kappa_input='top_logits',
+        global_kappa_param_granularity=granularity,
+    )
+    model = GPT(config)
+    model.init_weights()
+    experts = model.transformer.h[1].mlp.experts
+    center_param = model.global_kappa_center if granularity == 'global' else experts.kappa_center
+    assert center_param is not None
+    assert tuple(center_param.shape) == expected_shape
+    assert torch.all(center_param == 0)
+
+    with torch.no_grad():
+        bias_param = model.global_kappa_bias if granularity == 'global' else experts.kappa_bias
+        scale_param = model.global_kappa_scale if granularity == 'global' else experts.kappa_scale
+        bias_param.copy_(torch.linspace(-0.2, 0.3, bias_param.numel()).view_as(bias_param))
+        scale_param.copy_(torch.linspace(0.4, 0.9, scale_param.numel()).view_as(scale_param))
+        center_param.copy_(torch.linspace(0.5, 1.2, center_param.numel()).view_as(center_param))
+
+    raw_gate = torch.randn(3, 4, 32)
+    scores = torch.rand(3, 4) + 0.5
+    experts.train()
+    train_out = experts._apply_kappa_slope_scaled_activation(
+        raw_gate,
+        experts._materialize_kappa_bias(),
+        scores,
+        kappa_scale=experts._materialize_kappa_scale(),
+        kappa_center=experts._materialize_kappa_center(),
+    )
+    experts.eval()
+    eval_out = experts._apply_kappa_slope_scaled_activation(
+        raw_gate,
+        experts._materialize_kappa_bias_for_eval(torch.float32, raw_gate.device),
+        scores,
+    )
+    torch.testing.assert_close(train_out, eval_out)
+
+    # Exact formula check: slope_work = kappa_bias + (s - kappa_center) * kappa_scale
+    expected_slope_work = (
+        experts._materialize_kappa_bias().unsqueeze(1)
+        + (scores.unsqueeze(-1) - experts._materialize_kappa_center().view(-1, 1, 1))
+        * experts._materialize_kappa_scale().unsqueeze(1)
+    )
+    max_scale = experts.kappa_slope_max_scale.to(dtype=torch.float32)
+    expected_scale = torch.exp(torch.log(max_scale) * expected_slope_work.tanh())
+    expected_out = raw_gate * torch.sigmoid(raw_gate * expected_scale)
+    torch.testing.assert_close(eval_out, expected_out)
+
+    # Backward compatibility: loading a checkpoint without kappa_center keeps it at 0.
+    legacy_state = {k: v for k, v in model.state_dict().items() if 'kappa_center' not in k}
+    reloaded = GPT(config)
+    reloaded.init_weights()
+    reloaded.load_state_dict(legacy_state, strict=True)
+    reloaded_center = (
+        reloaded.global_kappa_center
+        if granularity == 'global'
+        else reloaded.transformer.h[1].mlp.experts.kappa_center
+    )
+    assert torch.all(reloaded_center == 0)
 
 
 def test_kappa_slopes_match_tanh_formula_for_dense_and_moe(monkeypatch):

@@ -15,9 +15,9 @@ import torch
 
 
 LAMBDA_KEYS = ("resid_lambdas", "x0_lambdas", "ut_source_lambdas")
-KAPPA_NAMES = ("kappa_scale", "kappa_bias")
+KAPPA_NAMES = ("kappa_scale", "kappa_bias", "kappa_center")
 KAPPA_LAYER_PATTERN = re.compile(
-    r"transformer\.h\.(?P<layer>\d+)\.mlp(?:\.experts)?\.(?P<name>kappa_(?:bias|scale))"
+    r"transformer\.h\.(?P<layer>\d+)\.mlp(?:\.experts)?\.(?P<name>kappa_(?:bias|scale|center))"
 )
 
 

@@ -1721,6 +1721,7 @@ class Qwen3MLPExperts(nn.Module):
         self.log_implicit_gate_proj_bias = bool(getattr(config, 'log_implicit_gate_proj_bias', False))
         self._shared_kappa_bias = None
         self._shared_kappa_scale = None
+        self._shared_kappa_center = None
         self._eval_kappa_bias_cache = None
         self._eval_kappa_bias_cache_dtype = None
         self._eval_kappa_bias_cache_device = None
@@ -1741,6 +1742,16 @@ class Qwen3MLPExperts(nn.Module):
         self._eval_kappa_scale_unsqueezed_cache_device = None
         self._eval_kappa_scale_unsqueezed_cache_version = None
         self._eval_kappa_scale_unsqueezed_cache_kappa_slot = None
+        self._eval_kappa_center_cache = None
+        self._eval_kappa_center_cache_dtype = None
+        self._eval_kappa_center_cache_device = None
+        self._eval_kappa_center_cache_version = None
+        self._eval_kappa_center_cache_kappa_slot = None
+        self._eval_kappa_center_unsqueezed_cache = None
+        self._eval_kappa_center_unsqueezed_cache_dtype = None
+        self._eval_kappa_center_unsqueezed_cache_device = None
+        self._eval_kappa_center_unsqueezed_cache_version = None
+        self._eval_kappa_center_unsqueezed_cache_kappa_slot = None
         self._eval_log_kappa_slope_max_scale_cache = None
         self._eval_log_kappa_slope_max_scale_cache_dtype = None
         self._eval_log_kappa_slope_max_scale_cache_device = None
@@ -1752,23 +1763,29 @@ class Qwen3MLPExperts(nn.Module):
             self.use_kappa_swiglu
             and self.kappa_input in {'top_logits', 'router_probs'}
         )
+        self.use_kappa_center_param = self.use_kappa_scale_param
         if self.use_kappa_swiglu:
             kappa_bias_shape = (self.num_kappa_slots, *self._get_kappa_bias_parameter_shape())
+            kappa_center_shape = (self.num_kappa_slots, *self._get_kappa_center_parameter_shape())
             if self.global_kappa_param_granularity == 'global':
                 self.register_parameter('kappa_bias', None)
                 self.register_parameter('kappa_scale', None)
+                self.register_parameter('kappa_center', None)
             else:
                 self.kappa_bias = nn.Parameter(torch.empty(*kappa_bias_shape))
                 if self.use_kappa_scale_param:
                     self.kappa_scale = nn.Parameter(torch.empty(*kappa_bias_shape))
+                    self.kappa_center = nn.Parameter(torch.zeros(*kappa_center_shape))
                 else:
                     self.register_parameter('kappa_scale', None)
+                    self.register_parameter('kappa_center', None)
             self.register_parameter('kappa_bias_expert', None)
             self.register_parameter('kappa_bias_intermediate', None)
             self.register_parameter('kappa_bias_residual', None)
         else:
             self.register_parameter('kappa_bias', None)
             self.register_parameter('kappa_scale', None)
+            self.register_parameter('kappa_center', None)
             self.register_parameter('kappa_bias_expert', None)
             self.register_parameter('kappa_bias_intermediate', None)
             self.register_parameter('kappa_bias_residual', None)
@@ -1783,8 +1800,14 @@ class Qwen3MLPExperts(nn.Module):
             torch.ones(self.n_exp, self.intermediate_size),
             persistent=False,
         )
+        self.register_buffer(
+            "disabled_kappa_center",
+            torch.zeros(self.n_exp),
+            persistent=False,
+        )
         self.register_buffer("initial_kappa_bias", None, persistent=False)
         self.register_buffer("initial_kappa_scale", None, persistent=False)
+        self.register_buffer("initial_kappa_center", None, persistent=False)
         self.c_fc   = nn.Parameter(torch.empty(self.n_exp, self.hidden_size, self.intermediate_size))
         self.c_proj = nn.Parameter(torch.empty(self.n_exp, self.intermediate_size, self.hidden_size))
 
@@ -1827,6 +1850,15 @@ class Qwen3MLPExperts(nn.Module):
               f"Unsupported kappa bias granularity: {self.global_kappa_param_granularity!r}"
         )
 
+    def _get_kappa_center_parameter_shape(self):
+        if self.global_kappa_param_granularity in {'per-gate', 'per-expert'}:
+            return (self.n_exp,)
+        if self.global_kappa_param_granularity in {'per-layer', 'global'}:
+            return (1,)
+        raise ValueError(
+              f"Unsupported kappa bias granularity: {self.global_kappa_param_granularity!r}"
+        )
+
     def bind_shared_kappa_bias(self, kappa_bias):
         if self.global_kappa_param_granularity != 'global':
             raise ValueError("Shared kappa_bias binding is only valid for global granularity")
@@ -1836,6 +1868,11 @@ class Qwen3MLPExperts(nn.Module):
         if self.global_kappa_param_granularity != 'global':
             raise ValueError("Shared kappa_scale binding is only valid for global granularity")
         self._shared_kappa_scale = kappa_scale
+
+    def bind_shared_kappa_center(self, kappa_center):
+        if self.global_kappa_param_granularity != 'global':
+            raise ValueError("Shared kappa_center binding is only valid for global granularity")
+        self._shared_kappa_center = kappa_center
 
     def _get_kappa_bias_parameter(self):
         kappa_bias = self.kappa_bias
@@ -1849,20 +1886,33 @@ class Qwen3MLPExperts(nn.Module):
             return kappa_scale
         return self._shared_kappa_scale
 
+    def _get_kappa_center_parameter(self):
+        kappa_center = self.kappa_center
+        if kappa_center is not None:
+            return kappa_center
+        return self._shared_kappa_center
+
     @torch.no_grad()
     def snapshot_kappa_param_references(self):
         if not self.use_kappa_swiglu:
             self.initial_kappa_bias = None
             self.initial_kappa_scale = None
+            self.initial_kappa_center = None
             return self.initial_kappa_bias, self.initial_kappa_scale
         self.initial_kappa_bias = torch.stack([
             self._materialize_kappa_bias(kappa_slot)
             for kappa_slot in range(self.num_kappa_slots)
         ]).detach().clone()
         self.initial_kappa_scale = None
+        self.initial_kappa_center = None
         if self.use_kappa_scale_param:
             self.initial_kappa_scale = torch.stack([
                 self._materialize_kappa_scale(kappa_slot)
+                for kappa_slot in range(self.num_kappa_slots)
+            ]).detach().clone()
+        if self.use_kappa_center_param:
+            self.initial_kappa_center = torch.stack([
+                self._materialize_kappa_center(kappa_slot)
                 for kappa_slot in range(self.num_kappa_slots)
             ]).detach().clone()
         return self.initial_kappa_bias, self.initial_kappa_scale
@@ -1910,6 +1960,24 @@ class Qwen3MLPExperts(nn.Module):
         if self.global_kappa_param_granularity == 'per-expert':
             return kappa_scale.unsqueeze(-1).expand(-1, self.intermediate_size) + 0
         return kappa_scale.reshape(1, 1).expand(self.n_exp, self.intermediate_size) + 0
+
+    def _materialize_kappa_center(self, kappa_slot=None):
+        if kappa_slot is None:
+            kappa_slot = self.kappa_phase if self.separate_base_sft_kappa else 0
+        if not self.use_kappa_center_param:
+            return self.disabled_kappa_center.detach().requires_grad_(True)
+        kappa_center = self._get_kappa_center_parameter()
+        if kappa_center is None:
+            if self.global_kappa_param_granularity == 'global':
+                return self.disabled_kappa_center.detach().requires_grad_(True)
+            raise RuntimeError("kappa_center was enabled but no parameter was bound")
+        if self.separate_base_sft_kappa and kappa_slot == 1:
+            kappa_center = scale_grad(kappa_center[0], 0.1) + kappa_center[1]
+        else:
+            kappa_center = kappa_center[kappa_slot]
+        if self.global_kappa_param_granularity in {'per-gate', 'per-expert'}:
+            return kappa_center + 0
+        return kappa_center.reshape(1).expand(self.n_exp) + 0
 
     def zerosum_kappa_expert_means(self):
         if self.use_kappa_scale_param:
@@ -2024,6 +2092,60 @@ class Qwen3MLPExperts(nn.Module):
         return cached
 
     @torch._dynamo.disable
+    def _materialize_kappa_center_for_eval(self, target_dtype, target_device, kappa_slot=0):
+        if not self.use_kappa_center_param:
+            return self.disabled_kappa_center.to(device=target_device, dtype=target_dtype)
+        kappa_center = self._get_kappa_center_parameter()
+        if kappa_center is None:
+            if self.global_kappa_param_granularity == 'global':
+                return self.disabled_kappa_center.to(device=target_device, dtype=target_dtype)
+            raise RuntimeError("kappa_center was enabled but no parameter was bound")
+        version = kappa_center._version
+        if (
+            self._eval_kappa_center_cache is not None
+            and self._eval_kappa_center_cache_dtype == target_dtype
+            and self._eval_kappa_center_cache_device == target_device
+            and self._eval_kappa_center_cache_version == version
+            and self._eval_kappa_center_cache_kappa_slot == kappa_slot
+        ):
+            return self._eval_kappa_center_cache
+        materialized = self._materialize_kappa_center(kappa_slot).to(device=target_device, dtype=target_dtype)
+        self._eval_kappa_center_cache = materialized
+        self._eval_kappa_center_cache_dtype = target_dtype
+        self._eval_kappa_center_cache_device = target_device
+        self._eval_kappa_center_cache_version = version
+        self._eval_kappa_center_cache_kappa_slot = kappa_slot
+        return materialized
+
+    @torch._dynamo.disable
+    def _get_kappa_center_unsqueezed_for_eval(self, target_dtype, target_device, kappa_slot=0):
+        if not self.use_kappa_center_param:
+            return self.disabled_kappa_center.to(device=target_device, dtype=target_dtype).view(-1, 1, 1)
+        kappa_center = self._get_kappa_center_parameter()
+        if kappa_center is None:
+            if self.global_kappa_param_granularity == 'global':
+                return self.disabled_kappa_center.to(device=target_device, dtype=target_dtype).view(-1, 1, 1)
+            raise RuntimeError("kappa_center was enabled but no parameter was bound")
+        version = kappa_center._version
+        if (
+            self._eval_kappa_center_unsqueezed_cache is not None
+            and self._eval_kappa_center_unsqueezed_cache_dtype == target_dtype
+            and self._eval_kappa_center_unsqueezed_cache_device == target_device
+            and self._eval_kappa_center_unsqueezed_cache_version == version
+            and self._eval_kappa_center_unsqueezed_cache_kappa_slot == kappa_slot
+        ):
+            return self._eval_kappa_center_unsqueezed_cache
+        cached = self._materialize_kappa_center_for_eval(
+            target_dtype, target_device, kappa_slot
+        ).view(-1, 1, 1)
+        self._eval_kappa_center_unsqueezed_cache = cached
+        self._eval_kappa_center_unsqueezed_cache_dtype = target_dtype
+        self._eval_kappa_center_unsqueezed_cache_device = target_device
+        self._eval_kappa_center_unsqueezed_cache_version = version
+        self._eval_kappa_center_unsqueezed_cache_kappa_slot = kappa_slot
+        return cached
+
+    @torch._dynamo.disable
     def _get_log_kappa_slope_max_scale_for_eval(self, target_dtype, target_device):
         version = self.kappa_slope_max_scale._version
         if (
@@ -2046,6 +2168,7 @@ class Qwen3MLPExperts(nn.Module):
         kappa_bias,
         selected_gate_scores,
         kappa_scale=None,
+        kappa_center=None,
         kappa_slot=0,
         loss_accum=None,
         valid_score_mask=None,
@@ -2058,13 +2181,17 @@ class Qwen3MLPExperts(nn.Module):
         kappa_slope_max_scale = self.kappa_slope_max_scale.to(device=kappa_bias.device, dtype=target_dtype)
         if self.kappa_input in {'top_logits', 'router_probs'}:
             if kappa_scale is None:
-                kappa_scale = self._materialize_kappa_scale()
+                kappa_scale = self._materialize_kappa_scale(kappa_slot)
+            if kappa_center is None:
+                kappa_center = self._materialize_kappa_center(kappa_slot)
             kappa_scale = kappa_scale.to(dtype=target_dtype).unsqueeze(1)
-            slope_work = torch.addcmul(kappa_bias, slope_work, kappa_scale)
+            kappa_center = kappa_center.to(dtype=target_dtype).view(-1, 1, 1)
+            slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
         else:
             slope_work = slope_work * kappa_bias
-        reg_scores = selected_gate_scores.detach().unsqueeze(-1)
+        reg_scores = selected_gate_scores.detach().to(dtype=target_dtype).unsqueeze(-1)
         if self.kappa_input in {'top_logits', 'router_probs'}:
+            reg_scores = reg_scores - kappa_center.detach()
             reg_bias = kappa_bias
             reg_scale = kappa_scale
         else:
@@ -2104,7 +2231,10 @@ class Qwen3MLPExperts(nn.Module):
             kappa_scale = self._get_kappa_scale_unsqueezed_for_eval(
                 target_dtype, kappa_bias.device, kappa_slot
             )
-            slope_work = torch.addcmul(kappa_bias, slope_work, kappa_scale)
+            kappa_center = self._get_kappa_center_unsqueezed_for_eval(
+                target_dtype, kappa_bias.device, kappa_slot
+            )
+            slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
         else:
             slope_work = slope_work * kappa_bias
         slope_work.tanh_()
@@ -2120,6 +2250,7 @@ class Qwen3MLPExperts(nn.Module):
         kappa_bias,
         selected_gate_scores,
         kappa_scale=None,
+        kappa_center=None,
         kappa_slot=0,
         loss_accum=None,
         valid_score_mask=None,
@@ -2130,6 +2261,7 @@ class Qwen3MLPExperts(nn.Module):
                 kappa_bias,
                 selected_gate_scores,
                 kappa_scale=kappa_scale,
+                kappa_center=kappa_center,
                 kappa_slot=kappa_slot,
                 loss_accum=loss_accum,
                 valid_score_mask=valid_score_mask,
@@ -2301,8 +2433,11 @@ class Qwen3MLPExperts(nn.Module):
                     kappa_slot,
                 )
             kappa_scale = None
+            kappa_center = None
             if self.training and self.use_kappa_scale_param:
                 kappa_scale = self._materialize_kappa_scale(kappa_slot)
+            if self.training and self.use_kappa_center_param:
+                kappa_center = self._materialize_kappa_center(kappa_slot)
             if MANAGER.collect_load_balancing_stats:
                 with torch.no_grad():
                     _update_kappa_l2_norm_stats(
@@ -2318,6 +2453,7 @@ class Qwen3MLPExperts(nn.Module):
                 kappa_bias,
                 scaled_selected_gate_scores,
                 kappa_scale=kappa_scale,
+                kappa_center=kappa_center,
                 kappa_slot=kappa_slot,
                 loss_accum=loss_accum,
                 valid_score_mask=valid_score_mask,
@@ -2743,6 +2879,7 @@ class GPT(nn.Module):
         })
         self.register_parameter("global_kappa_bias", None)
         self.register_parameter("global_kappa_scale", None)
+        self.register_parameter("global_kappa_center", None)
         self._configure_kappa_bias_sharing()
 
         self.lm_head = nn.Linear(config.n_embd, padded_vocab_size, bias=False)
@@ -2802,8 +2939,10 @@ class GPT(nn.Module):
                 module.bind_shared_kappa_bias(self.global_kappa_bias)
         if bias_scale_enabled_modules:
             self.global_kappa_scale = nn.Parameter(torch.empty(num_kappa_slots, 1))
+            self.global_kappa_center = nn.Parameter(torch.zeros(num_kappa_slots, 1))
             for module in bias_scale_enabled_modules:
                 module.bind_shared_kappa_scale(self.global_kappa_scale)
+                module.bind_shared_kappa_center(self.global_kappa_center)
 
     def compute_kappa_slope_magnitude_losses(self):
         device = self.transformer.wte.weight.device
@@ -2875,7 +3014,7 @@ class GPT(nn.Module):
                 # Keep the model’s current value for these parameters 
                 # if they are missing in the checkpoint, to avoid loading errors 
                 # when changing kappa_bias configuration.
-                if 'kappa_scale' in name and name not in state_dict:
+                if ('kappa_scale' in name or 'kappa_center' in name) and name not in state_dict:
                     state_dict[name] = param.clone()
                 elif name == 'ut_source_lambdas' and name not in state_dict:
                     state_dict[name] = param.clone()
@@ -2956,6 +3095,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(self.global_kappa_bias)
         if self.global_kappa_scale is not None:
             torch.nn.init.zeros_(self.global_kappa_scale)
+        if self.global_kappa_center is not None:
+            torch.nn.init.zeros_(self.global_kappa_center)
         for block in self.transformer.h:
             mlp = getattr(block, 'mlp', None)
             if isinstance(mlp, MOELayer):
@@ -2964,6 +3105,8 @@ class GPT(nn.Module):
                     torch.nn.init.zeros_(experts.kappa_bias)
                 if isinstance(experts, Qwen3MLPExperts) and experts.kappa_scale is not None:
                     torch.nn.init.zeros_(experts.kappa_scale)
+                if isinstance(experts, Qwen3MLPExperts) and experts.kappa_center is not None:
+                    torch.nn.init.zeros_(experts.kappa_center)
             
         # Per-layer scalars
         self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
@@ -3205,6 +3348,7 @@ class GPT(nn.Module):
         moe_matrix_params = []
         moe_nonmatrix_params = []
         kappa_params = []
+        kappa_center_params = []
         value_embeds_params = []
         seen_param_ids = set()
         param_names = {}
@@ -3236,6 +3380,8 @@ class GPT(nn.Module):
                     or name.startswith('mlp.kappa_scale')
                 ):
                     append_param(kappa_params, param, full_name)
+                elif name.startswith('mlp.experts.kappa_center'):
+                    append_param(kappa_center_params, param, full_name)
                 elif name == 'ple.ple_embedding.ngram_embedding.weight':
                     append_param(value_embeds_params, param, full_name)
                 elif name == 'ple.conv1d.weight':
@@ -3248,6 +3394,7 @@ class GPT(nn.Module):
                     append_param(target_matrix_params, param, full_name)
         append_param(kappa_params, self.global_kappa_bias, 'global_kappa_bias')
         append_param(kappa_params, self.global_kappa_scale, 'global_kappa_scale')
+        append_param(kappa_center_params, self.global_kappa_center, 'global_kappa_center')
         for param in self.value_embeds.parameters():
             append_param(value_embeds_params, param)
         embedding_params = []
@@ -3264,7 +3411,7 @@ class GPT(nn.Module):
         assert len(list(self.parameters())) == (
             len(dense_matrix_params) + len(dense_nonmatrix_params) +
             len(moe_matrix_params) + len(moe_nonmatrix_params) +
-            len(kappa_params) +
+            len(kappa_params) + len(kappa_center_params) +
             len(embedding_params) + len(lm_head_params) + len(value_embeds_params) +
             len(resid_params) + len(x0_params)
         )
@@ -3302,6 +3449,26 @@ class GPT(nn.Module):
                 betas=(0.95, 0.98),
                 eps=1e-8,
                 weight_decay=0.01,
+            )
+        )
+        if getattr(self.config, 'separate_base_sft_kappa', False):
+            param_groups[-1]['active_kappa_slot'] = self.kappa_phase
+            param_groups[-1]['residual_kappa_slots'] = True
+        param_groups.append(
+            dict(
+                kind='adamw',
+                name='kappa_center_params',
+                params=kappa_center_params,
+                debug_param_names=[param_names[id(p)] for p in kappa_center_params],
+                lr=0.0,
+                base_lr=scalar_lr,
+                lr_scale_end=kappa_lr_final_scale,
+                lr_scale_max=kappa_lr_max_scale,
+                kappa_param_delay_start_iterations=kappa_param_delay_start_iterations,
+                lr_scale_warmup_iterations=kappa_lr_warmup_iterations,
+                betas=(0.95, 0.98),
+                eps=1e-8,
+                weight_decay=0.0,
             )
         )
         if getattr(self.config, 'separate_base_sft_kappa', False):
