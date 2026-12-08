@@ -404,7 +404,7 @@ def test_kappa_slope_max_scale_anneal_cli_is_wired_into_step_updates():
 
     assert '"--kappa-slope-max-scale-warmup-iteration-frac"' in source
     assert '"--kappa-slope-max-scale-annealing-iteration-frac"' not in source
-    assert 'dest="kappa_slope_max_scale_warmup_iteration_frac", type=float, default=0.1' in source
+    assert 'dest="kappa_slope_max_scale_warmup_iteration_frac", type=float, default=0.05' in source
     assert 'def get_kappa_slope_max_scale(target_max_scale, it, total_iterations, warmup_iteration_frac=0.1, delay_iterations=0):' in source
     assert 'moe_kappa_slope_max_scale = get_kappa_slope_max_scale(' in source
     assert 'dense_kappa_slope_max_scale = get_kappa_slope_max_scale(' in source

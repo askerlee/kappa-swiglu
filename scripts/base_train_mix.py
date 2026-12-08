@@ -279,7 +279,7 @@ parser.add_argument("--moe-kappa-slope-max-scale", type=float, default=3.0,
 parser.add_argument("--dense-kappa-slope-max-scale", type=float, default=2.0,
                     help="maximum slope scale used by dense kappa_bias modulation")
 parser.add_argument("--kappa-slope-max-scale-warmup-iteration-frac",
-                    dest="kappa_slope_max_scale_warmup_iteration_frac", type=float, default=0.15,
+                    dest="kappa_slope_max_scale_warmup_iteration_frac", type=float, default=0.05,
                     help="fraction of total iterations used to warm gate slope max scales from 1.0 to --moe-kappa-slope-max-scale / --dense-kappa-slope-max-scale after the initial delay window")
 parser.add_argument("--constant-kappa-dense-layers", dest="constant_kappa_dense_layers", type=str2bool, nargs='?', const=True, default=True,
                     help="apply the constant kappa_bias path to every dense transformer MLP layer, even when MoE layers use top_logits or router_probs")
@@ -305,7 +305,7 @@ parser.add_argument("--kappa-lr-final-scale",
 parser.add_argument("--kappa-delay-start-min-iterations",
                     dest="kappa_delay_start_min_iterations", type=int, default=200,
                     help="number of initial iterations to keep kappa_bias LR at 0 before warmup and annealing")
-parser.add_argument("--kappa-delay-start-iteration-frac", dest="kappa_delay_start_iteration_frac", type=float, default=0.1,
+parser.add_argument("--kappa-delay-start-iteration-frac", dest="kappa_delay_start_iteration_frac", type=float, default=0.025,
                     help="fractional delay for kappa_bias LR start; the effective delay is max(--kappa-delay-start-min-iterations, ceil(total_iterations * this value))")
 parser.add_argument("--kappa-lr-warmup-iterations", dest="kappa_lr_warmup_iterations", type=int, default=1000,
                     help="number of iterations to linearly ramp kappa_bias LR scale from 0 to --kappa-lr-max-scale before annealing to --kappa-lr-final-scale")
