@@ -69,6 +69,16 @@ def _infer_use_qwen3_dense_mlp(model_data, model_config_kwargs):
 
 def _infer_kappa_bias(model_data, model_config_kwargs):
     """Infer expert gate-projection bias config for checkpoints with sparse metadata."""
+    if "use_kappa_center" not in model_config_kwargs:
+        has_kappa_center = any(
+            key == "global_kappa_center"
+            or re.match(r"^transformer\.h\.\d+\.mlp\.experts\.kappa_center$", key) is not None
+            for key in model_data
+        )
+        if has_kappa_center:
+            model_config_kwargs["use_kappa_center"] = True
+            log0("Patching missing use_kappa_center in model config to True")
+
     if "use_kappa_swiglu" in model_config_kwargs:
         return
 
@@ -265,18 +275,25 @@ def _resize_ut_kappa_parameters(model_data, model_config, total_ut_steps):
     intermediate_size = 4 * model_config.n_embd
     moe_layer_indices = set(get_moe_layer_indices(model_config))
     for key in list(model_data):
-        if key in {"global_kappa_bias", "global_kappa_scale"}:
+        if key in {"global_kappa_bias", "global_kappa_scale", "global_kappa_center"}:
             base_shape = (1,)
         else:
             match = re.match(
-                r"^transformer\.h\.(\d+)\.mlp(\.experts)?\.kappa_(?:bias|scale)$",
+                r"^transformer\.h\.(\d+)\.mlp(\.experts)?\.(kappa_(?:bias|scale|center))$",
                 key,
             )
             if match is None:
                 continue
             layer_idx = int(match.group(1))
             is_moe = match.group(2) is not None or layer_idx in moe_layer_indices
-            if granularity == "per-gate":
+            param_name = match.group(3)
+            if param_name == "kappa_center":
+                base_shape = (
+                    (model_config.n_exp,)
+                    if granularity in {"per-gate", "per-expert"} and is_moe
+                    else (1,)
+                )
+            elif granularity == "per-gate":
                 base_shape = (
                     (model_config.n_exp, intermediate_size)
                     if is_moe

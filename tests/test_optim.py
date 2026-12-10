@@ -788,14 +788,33 @@ def test_setup_optimizer_places_kappa_params_in_scaled_adamw_group():
     assert kappa_bias_group['eps'] == 1e-8
     assert kappa_bias_group['lr_scale_end'] == 1.0
     assert kappa_bias_group['lr_scale_warmup_iterations'] == 1000
+    assert all(group.get('name') != 'kappa_center_params' for group in optimizer.param_groups)
 
+    center_config = GPTConfig(
+        n_layer=4,
+        moe_start_layer=1,
+        moe_layer_stride=1,
+        n_exp=2,
+        n_embd=8,
+        n_head=2,
+        use_kappa_swiglu=True,
+        use_kappa_center=True,
+    )
+    center_model = GPT(center_config)
+    center_optimizer = center_model.setup_optimizer(
+        embedding_lr=0.2,
+        matrix_lr=0.01,
+        weight_decay=0.0,
+        kappa_lr_final_scale=1.0,
+        kappa_lr_warmup_iterations=1000,
+    )
     kappa_center_params = {
         param
-        for name, param in model.named_parameters()
+        for name, param in center_model.named_parameters()
         if 'kappa_center' in name
     }
     kappa_center_group = next(
-        group for group in optimizer.param_groups
+        group for group in center_optimizer.param_groups
         if group.get('name') == 'kappa_center_params'
     )
     assert kappa_center_params

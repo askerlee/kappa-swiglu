@@ -102,6 +102,8 @@ parser.add_argument("--use-kappa-swiglu", type=str2bool, nargs='?', const=True, 
                     help="override the base model's kappa SwiGLU setting (default: inherit)")
 parser.add_argument("--disable-kappa-bias", type=str2bool, nargs='?', const=True, default=None,
                     help="force effective kappa bias to zero while keeping kappa scale enabled (default: inherit checkpoint)")
+parser.add_argument("--kappa-dropout", dest="kappa_dropout", type=float, default=None,
+                    help="override training kappa slope dropout probability (default: inherit checkpoint)")
 parser.add_argument("--constant-kappa-dense-layers", dest="constant_kappa_dense_layers", type=str2bool, nargs='?', const=True, default=None,
                     help="override constant kappa bias for dense layers (default: inherit from base model)")
 # Training horizon
@@ -273,6 +275,7 @@ model, tokenizer, meta = load_model(
     activation_offload=args.activation_offload,
     use_kappa_swiglu=use_kappa_swiglu,
     disable_kappa_bias=args.disable_kappa_bias,
+    kappa_dropout=args.kappa_dropout,
     constant_kappa_bias_dense_layers=args.constant_kappa_dense_layers,
     refresh_kappa_param_references=False,
 )

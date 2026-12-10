@@ -1516,6 +1516,7 @@ class Qwen3MLP(nn.Module):
         self.act_fn = SiLUActivation()
         self.kappa_input = getattr(config, 'kappa_input', 'router_probs')
         self.disable_kappa_bias = bool(getattr(config, 'disable_kappa_bias', False))
+        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.0))
         self.kappa_input_constant = getattr(config, 'kappa_input_constant', None)
         self.register_buffer(
             'kappa_slope_max_scale',
@@ -1684,9 +1685,18 @@ class Qwen3MLP(nn.Module):
             if MANAGER.collect_load_balancing_stats:
                 _update_kappa_l2_norm_stats(kappa_bias)
                 self._update_kappa_slope_scale_stats(slope_scales)
-            gate_out = gate_out_raw * torch.sigmoid(
-                gate_out_raw * slope_scales.to(dtype=gate_out_raw.dtype)
-            )
+            effective_slope = slope_scales.to(dtype=gate_out_raw.dtype)
+            if self.training and self.kappa_dropout > 0.0:
+                keep_mask = (
+                    torch.rand(
+                        gate_out_raw.shape[:-1],
+                        device=gate_out_raw.device,
+                        dtype=torch.float32,
+                    )
+                    >= self.kappa_dropout
+                ).unsqueeze(-1)
+                effective_slope = torch.where(keep_mask, effective_slope, effective_slope.new_ones(()))
+            gate_out = gate_out_raw * torch.sigmoid(gate_out_raw * effective_slope)
         else:
             gate_out = self.act_fn(gate_out_raw)
         if self.swiglu_norm_output:
@@ -1709,6 +1719,7 @@ class Qwen3MLPExperts(nn.Module):
         self.use_normbalanceloss = getattr(config, 'swiglu_norm_reg', None) == 'normbalanceloss'
         self.kappa_input = getattr(config, 'kappa_input', 'router_probs')
         self.disable_kappa_bias = bool(getattr(config, 'disable_kappa_bias', False))
+        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.0))
         self.register_buffer(
             'kappa_slope_max_scale',
             torch.tensor(float(getattr(config, 'moe_kappa_slope_max_scale', 3.0))),
@@ -1767,7 +1778,10 @@ class Qwen3MLPExperts(nn.Module):
             self.use_kappa_swiglu
             and self.kappa_input in {'top_logits', 'router_probs'}
         )
-        self.use_kappa_center_param = self.use_kappa_scale_param
+        self.use_kappa_center_param = (
+            self.use_kappa_scale_param
+            and bool(getattr(config, 'use_kappa_center', False))
+        )
         if self.use_kappa_swiglu:
             kappa_bias_shape = (self.num_kappa_slots, *self._get_kappa_bias_parameter_shape())
             kappa_center_shape = (self.num_kappa_slots, *self._get_kappa_center_parameter_shape())
@@ -1779,9 +1793,11 @@ class Qwen3MLPExperts(nn.Module):
                 self.kappa_bias = nn.Parameter(torch.empty(*kappa_bias_shape))
                 if self.use_kappa_scale_param:
                     self.kappa_scale = nn.Parameter(torch.empty(*kappa_bias_shape))
-                    self.kappa_center = nn.Parameter(torch.zeros(*kappa_center_shape))
                 else:
                     self.register_parameter('kappa_scale', None)
+                if self.use_kappa_center_param:
+                    self.kappa_center = nn.Parameter(torch.zeros(*kappa_center_shape))
+                else:
                     self.register_parameter('kappa_center', None)
             self.register_parameter('kappa_bias_expert', None)
             self.register_parameter('kappa_bias_intermediate', None)
@@ -2186,16 +2202,20 @@ class Qwen3MLPExperts(nn.Module):
         if self.kappa_input in {'top_logits', 'router_probs'}:
             if kappa_scale is None:
                 kappa_scale = self._materialize_kappa_scale(kappa_slot)
-            if kappa_center is None:
-                kappa_center = self._materialize_kappa_center(kappa_slot)
             kappa_scale = kappa_scale.to(dtype=target_dtype).unsqueeze(1)
-            kappa_center = kappa_center.to(dtype=target_dtype).view(-1, 1, 1)
-            slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
+            if self.use_kappa_center_param:
+                if kappa_center is None:
+                    kappa_center = self._materialize_kappa_center(kappa_slot)
+                kappa_center = kappa_center.to(dtype=target_dtype).view(-1, 1, 1)
+                slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
+            else:
+                slope_work = torch.addcmul(kappa_bias, slope_work, kappa_scale)
         else:
             slope_work = slope_work * kappa_bias
         reg_scores = selected_gate_scores.detach().to(dtype=target_dtype).unsqueeze(-1)
         if self.kappa_input in {'top_logits', 'router_probs'}:
-            reg_scores = reg_scores - kappa_center.detach()
+            if self.use_kappa_center_param:
+                reg_scores = reg_scores - kappa_center.detach()
             reg_bias = kappa_bias
             reg_scale = kappa_scale
         else:
@@ -2214,6 +2234,16 @@ class Qwen3MLPExperts(nn.Module):
         slope_work = slope_work.to(dtype=gate_out_raw.dtype)
         if MANAGER.collect_load_balancing_stats:
             self._update_kappa_slope_scale_stats(slope_work, selected_gate_scores)
+        if self.kappa_dropout > 0.0:
+            keep_mask = (
+                torch.rand(
+                    slope_work.shape[:2],
+                    device=slope_work.device,
+                    dtype=torch.float32,
+                )
+                >= self.kappa_dropout
+            ).unsqueeze(-1)
+            slope_work = torch.where(keep_mask, slope_work, slope_work.new_ones(()))
         return gate_out_raw * torch.sigmoid(gate_out_raw * slope_work)
 
     def _apply_kappa_slope_scaled_activation_inference(
@@ -2235,10 +2265,13 @@ class Qwen3MLPExperts(nn.Module):
             kappa_scale = self._get_kappa_scale_unsqueezed_for_eval(
                 target_dtype, kappa_bias.device, kappa_slot
             )
-            kappa_center = self._get_kappa_center_unsqueezed_for_eval(
-                target_dtype, kappa_bias.device, kappa_slot
-            )
-            slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
+            if self.use_kappa_center_param:
+                kappa_center = self._get_kappa_center_unsqueezed_for_eval(
+                    target_dtype, kappa_bias.device, kappa_slot
+                )
+                slope_work = torch.addcmul(kappa_bias, slope_work - kappa_center, kappa_scale)
+            else:
+                slope_work = torch.addcmul(kappa_bias, slope_work, kappa_scale)
         else:
             slope_work = slope_work * kappa_bias
         slope_work.tanh_()
@@ -2944,10 +2977,15 @@ class GPT(nn.Module):
                 module.bind_shared_kappa_bias(self.global_kappa_bias)
         if bias_scale_enabled_modules:
             self.global_kappa_scale = nn.Parameter(torch.empty(num_kappa_slots, 1))
-            self.global_kappa_center = nn.Parameter(torch.zeros(num_kappa_slots, 1))
             for module in bias_scale_enabled_modules:
                 module.bind_shared_kappa_scale(self.global_kappa_scale)
-                module.bind_shared_kappa_center(self.global_kappa_center)
+            bias_center_enabled_modules = [
+                module for module in bias_scale_enabled_modules if module.use_kappa_center_param
+            ]
+            if bias_center_enabled_modules:
+                self.global_kappa_center = nn.Parameter(torch.zeros(num_kappa_slots, 1))
+                for module in bias_center_enabled_modules:
+                    module.bind_shared_kappa_center(self.global_kappa_center)
 
     def compute_kappa_slope_magnitude_losses(self):
         device = self.transformer.wte.weight.device
@@ -3459,26 +3497,27 @@ class GPT(nn.Module):
         if getattr(self.config, 'separate_base_sft_kappa', False):
             param_groups[-1]['active_kappa_slot'] = self.kappa_phase
             param_groups[-1]['residual_kappa_slots'] = True
-        param_groups.append(
-            dict(
-                kind='adamw',
-                name='kappa_center_params',
-                params=kappa_center_params,
-                debug_param_names=[param_names[id(p)] for p in kappa_center_params],
-                lr=0.0,
-                base_lr=scalar_lr,
-                lr_scale_end=kappa_lr_final_scale,
-                lr_scale_max=kappa_lr_max_scale,
-                kappa_param_delay_start_iterations=kappa_param_delay_start_iterations,
-                lr_scale_warmup_iterations=kappa_lr_warmup_iterations,
-                betas=(0.95, 0.98),
-                eps=1e-8,
-                weight_decay=0.0,
+        if kappa_center_params:
+            param_groups.append(
+                dict(
+                    kind='adamw',
+                    name='kappa_center_params',
+                    params=kappa_center_params,
+                    debug_param_names=[param_names[id(p)] for p in kappa_center_params],
+                    lr=0.0,
+                    base_lr=scalar_lr,
+                    lr_scale_end=kappa_lr_final_scale,
+                    lr_scale_max=kappa_lr_max_scale,
+                    kappa_param_delay_start_iterations=kappa_param_delay_start_iterations,
+                    lr_scale_warmup_iterations=kappa_lr_warmup_iterations,
+                    betas=(0.95, 0.98),
+                    eps=1e-8,
+                    weight_decay=0.0,
+                )
             )
-        )
-        if getattr(self.config, 'separate_base_sft_kappa', False):
-            param_groups[-1]['active_kappa_slot'] = self.kappa_phase
-            param_groups[-1]['residual_kappa_slots'] = True
+            if getattr(self.config, 'separate_base_sft_kappa', False):
+                param_groups[-1]['active_kappa_slot'] = self.kappa_phase
+                param_groups[-1]['residual_kappa_slots'] = True
         param_groups.append(
             dict(
                 kind='adamw',

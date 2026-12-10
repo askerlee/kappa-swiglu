@@ -2118,8 +2118,10 @@ def test_kappa_slope_l2_uses_valid_pre_transform_values(kappa_input, empty_mask)
     conditioning = scores.unsqueeze(-1)
     if kappa_input == 'constant':
         slope = bias.unsqueeze(1) * conditioning
-    else:
+    elif center is not None:
         slope = bias.unsqueeze(1) + scale.unsqueeze(1) * (conditioning - center.view(-1, 1, 1))
+    else:
+        slope = bias.unsqueeze(1) + scale.unsqueeze(1) * conditioning
     slope = slope.expand_as(raw_gate)
     expected = slope[mask].square().sum() / max(int(mask.sum()) * raw_gate.size(-1), 1)
     loss = accum.aggregate('kappa_slope_l2_loss')
@@ -2132,6 +2134,29 @@ def test_kappa_slope_l2_uses_valid_pre_transform_values(kappa_input, empty_mask)
         raw_gate.detach(), bias.detach(), scores.detach(), loss_accum=accum,
     )
     torch.testing.assert_close(accum.aggregate('kappa_slope_l2_loss'), loss)
+
+
+def test_kappa_center_disabled_by_default():
+    config = GPTConfig(
+        n_layer=2,
+        moe_start_layer=1,
+        moe_layer_stride=1,
+        n_exp=3,
+        n_embd=32,
+        n_head=2,
+        vocab_size=32,
+        sequence_len=8,
+        use_kappa_swiglu=True,
+        kappa_input='top_logits',
+    )
+    assert config.use_kappa_center is False
+    model = GPT(config)
+    model.init_weights()
+    experts = model.transformer.h[1].mlp.experts
+    assert experts.use_kappa_center_param is False
+    assert experts.kappa_center is None
+    assert model.global_kappa_center is None
+    assert all('kappa_center' not in name for name, _ in model.named_parameters())
 
 
 @pytest.mark.parametrize('granularity,expected_shape', [
@@ -2152,6 +2177,7 @@ def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch
         vocab_size=32,
         sequence_len=8,
         use_kappa_swiglu=True,
+        use_kappa_center=True,
         kappa_input='top_logits',
         global_kappa_param_granularity=granularity,
     )
@@ -2222,6 +2248,100 @@ def test_kappa_center_shapes_train_eval_parity_and_checkpoint_compat(monkeypatch
         _, losses = model(idx, idx)
         torch.testing.assert_close(losses['kappa_center_mean'].mean(), torch.tensor(0.5))
         torch.testing.assert_close(losses['kappa_center_abs_mean'].mean(), torch.tensor(3.5 / 3.0))
+
+
+def test_kappa_dropout_falls_back_to_vanilla_silu_in_training_only(monkeypatch):
+    monkeypatch.setattr('nanochat.gpt.MANAGER', MOEManager())
+    with pytest.raises(ValueError, match="kappa_dropout must be in"):
+        GPTConfig(kappa_dropout=-0.1)
+    with pytest.raises(ValueError, match="kappa_dropout must be in"):
+        GPTConfig(kappa_dropout=1.1)
+
+    config = GPTConfig(
+        n_layer=2,
+        moe_start_layer=1,
+        moe_layer_stride=1,
+        n_exp=2,
+        n_embd=16,
+        n_head=2,
+        vocab_size=32,
+        sequence_len=8,
+        use_kappa_swiglu=True,
+        constant_kappa_bias_dense_layers=True,
+        kappa_input='top_logits',
+        kappa_dropout=1.0,
+    )
+    model = GPT(config)
+    model.init_weights()
+    dense_mlp = model.transformer.h[0].mlp
+    experts = model.transformer.h[1].mlp.experts
+    with torch.no_grad():
+        dense_mlp.c_proj.weight.fill_(0.2)
+        dense_mlp.kappa_bias.fill_(1.5)
+        experts.kappa_bias.fill_(1.5)
+        experts.kappa_scale.fill_(1.2)
+
+    # Dense Qwen3MLP: kappa_dropout=1.0 in training matches vanilla SiLU, while eval uses kappa.
+    x_dense = torch.randn(2, 5, 16)
+    dense_mlp.train()
+    dense_out_dropped = dense_mlp(x_dense)
+    expected_dense_vanilla = dense_mlp.c_proj(torch.nn.functional.silu(dense_mlp.gate_proj(x_dense)) * dense_mlp.c_fc(x_dense))
+    torch.testing.assert_close(dense_out_dropped, expected_dense_vanilla)
+    dense_out_dropped.sum().backward()
+    assert dense_mlp.kappa_bias.grad is None or torch.all(dense_mlp.kappa_bias.grad == 0)
+
+    dense_mlp.eval()
+    dense_out_eval = dense_mlp(x_dense)
+    assert not torch.allclose(dense_out_eval, expected_dense_vanilla)
+
+    # MoE Qwen3MLPExperts: kappa_dropout=1.0 in training matches vanilla SiLU, while eval uses kappa.
+    raw_gate = torch.randn(2, 6, 64, dtype=torch.bfloat16)
+    scores = torch.rand(2, 6, dtype=torch.bfloat16) + 0.5
+    experts.train()
+    moe_out_dropped = experts._apply_kappa_slope_scaled_activation(
+        raw_gate,
+        experts._materialize_kappa_bias(),
+        scores,
+        kappa_scale=experts._materialize_kappa_scale(),
+    )
+    assert moe_out_dropped.dtype == torch.bfloat16
+    torch.testing.assert_close(moe_out_dropped, torch.nn.functional.silu(raw_gate))
+    moe_out_dropped.float().sum().backward()
+    assert experts.kappa_bias.grad is None or torch.all(experts.kappa_bias.grad == 0)
+    assert experts.kappa_scale.grad is None or torch.all(experts.kappa_scale.grad == 0)
+
+    experts.eval()
+    moe_out_eval = experts._apply_kappa_slope_scaled_activation(
+        raw_gate,
+        experts._materialize_kappa_bias_for_eval(torch.float32, raw_gate.device),
+        scores,
+    )
+    assert not torch.allclose(moe_out_eval, torch.nn.functional.silu(raw_gate))
+
+    # Partial dropout (p=0.5): every token slot is either exact vanilla SiLU or exact full kappa.
+    experts.kappa_dropout = 0.5
+    experts.train()
+    torch.manual_seed(0)
+    raw_gate_big = torch.randn(2, 64, 64)
+    scores_big = torch.rand(2, 64) + 0.5
+    moe_partial = experts._apply_kappa_slope_scaled_activation(
+        raw_gate_big,
+        experts._materialize_kappa_bias(),
+        scores_big,
+        kappa_scale=experts._materialize_kappa_scale(),
+    )
+    vanilla_big = torch.nn.functional.silu(raw_gate_big)
+    experts.eval()
+    full_big = experts._apply_kappa_slope_scaled_activation(
+        raw_gate_big,
+        experts._materialize_kappa_bias_for_eval(torch.float32, raw_gate_big.device),
+        scores_big,
+    )
+    is_vanilla = (moe_partial - vanilla_big).abs().amax(dim=-1) < 1e-5
+    is_full = (moe_partial - full_big).abs().amax(dim=-1) < 1e-5
+    assert torch.all(is_vanilla | is_full)
+    drop_frac = is_vanilla.float().mean().item()
+    assert 0.25 < drop_frac < 0.75
 
 
 def test_kappa_slopes_match_tanh_formula_for_dense_and_moe(monkeypatch):

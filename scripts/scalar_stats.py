@@ -88,7 +88,8 @@ def calculate_kappa_ratio_mean(bias: torch.Tensor, scale: torch.Tensor) -> float
         return float("nan")
     return (bias_values[nonzero_scale] / scale_values[nonzero_scale]).mean().item()
 
-
+# shared_alpha is the single scalar α that best approximates kappa_bias as a proportional 
+# multiple of kappa_scale across the whole layer (least-squares fit through the origin)
 def calculate_kappa_shared_alpha(bias: torch.Tensor, scale: torch.Tensor) -> float:
     if bias.shape != scale.shape:
         raise ValueError(

@@ -1166,3 +1166,20 @@ def test_patch_missing_keys_removes_legacy_gate_proj_factors():
     assert torch.equal(model_data["transformer.h.0.mlp.experts.gate_proj"], dense_gate_proj)
     assert "transformer.h.0.mlp.experts.gate_proj_a" not in model_data
     assert "transformer.h.0.mlp.experts.gate_proj_b" not in model_data
+
+
+def test_infer_kappa_bias_enables_use_kappa_center_when_checkpoint_has_center_keys():
+    metadata_with_center = {"use_kappa_swiglu": True}
+    _infer_kappa_bias(
+        {"transformer.h.2.mlp.experts.kappa_center": torch.zeros(1, 4)},
+        metadata_with_center,
+    )
+    assert metadata_with_center["use_kappa_center"] is True
+
+    metadata_without_center = {"use_kappa_swiglu": True}
+    _infer_kappa_bias(
+        {"transformer.h.2.mlp.experts.kappa_bias": torch.zeros(1, 4, 16)},
+        metadata_without_center,
+    )
+    assert "use_kappa_center" not in metadata_without_center
+    assert GPTConfig(**metadata_without_center).use_kappa_center is False

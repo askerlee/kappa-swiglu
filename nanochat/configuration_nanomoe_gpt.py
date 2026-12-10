@@ -33,6 +33,8 @@ class GPTConfig:
         constant_kappa_bias_dense_layers: bool = False,
         global_kappa_param_granularity: str = "per-gate",
         disable_kappa_bias: bool = False,
+        use_kappa_center: bool = False,
+        kappa_dropout: float = 0.0,
         kappa_start_layer: int = 0,
         kappa_end_layer: int | None = None,
         log_implicit_gate_proj_bias: bool = False,
@@ -142,6 +144,12 @@ class GPTConfig:
             )
         self.global_kappa_param_granularity = global_kappa_param_granularity
         self.disable_kappa_bias = bool(disable_kappa_bias)
+        self.use_kappa_center = bool(use_kappa_center)
+        self.kappa_dropout = float(kappa_dropout)
+        if not (0.0 <= self.kappa_dropout <= 1.0):
+            raise ValueError(
+                f"kappa_dropout must be in [0.0, 1.0], got {kappa_dropout}"
+            )
         self.kappa_start_layer = int(kappa_start_layer)
         if self.kappa_start_layer < 0:
             raise ValueError(

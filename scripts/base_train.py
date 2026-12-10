@@ -267,6 +267,10 @@ parser.add_argument("--global-kappa-granularity", dest="global_kappa_granularity
                     help="sharing granularity for MoE kappa_bias: per-gate (default), per-expert, per-layer, or global")
 parser.add_argument("--disable-kappa-bias", type=str2bool, nargs='?', const=True, default=False,
                     help="force effective kappa bias to zero while keeping kappa scale enabled")
+parser.add_argument("--use-kappa-center", dest="use_kappa_center", type=str2bool, nargs='?', const=True, default=True,
+                    help="learn an unregularized per-expert scalar center subtracted from kappa_input before kappa_scale (default: True)")
+parser.add_argument("--kappa-dropout", dest="kappa_dropout", type=float, default=0.25,
+                    help="probability of dropping kappa slope modulation (falling back to vanilla SiLU, kappa=1) per token during training (default: 0.25)")
 parser.add_argument("--kappa-start-layer", dest="kappa_start_layer", type=int, default=2,
                     help="first transformer layer index where kappa_bias is enabled (default: when omitted and MoE is enabled, use min(moe_start_layer + 2, depth//2, 5); overridden to 0 by --constant-kappa-dense-layers)")
 parser.add_argument("--kappa-end-layer", dest="kappa_end_layer", type=int, default=-1,
@@ -659,6 +663,8 @@ def build_model_meta(depth):
         constant_kappa_bias_dense_layers=args.constant_kappa_dense_layers,
         global_kappa_param_granularity=args.global_kappa_granularity,
         disable_kappa_bias=args.disable_kappa_bias,
+        use_kappa_center=args.use_kappa_center,
+        kappa_dropout=args.kappa_dropout,
         kappa_start_layer=args.kappa_start_layer,
         kappa_end_layer=args.kappa_end_layer,
         log_implicit_gate_proj_bias=args.log_implicit_gate_proj_bias,
