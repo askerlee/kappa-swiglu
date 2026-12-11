@@ -34,7 +34,7 @@ class GPTConfig:
         global_kappa_param_granularity: str = "per-gate",
         disable_kappa_bias: bool = False,
         use_kappa_center: bool = False,
-        kappa_dropout: float = 0.0,
+        kappa_dropout: float = 0.25,
         kappa_start_layer: int = 0,
         kappa_end_layer: int | None = None,
         log_implicit_gate_proj_bias: bool = False,

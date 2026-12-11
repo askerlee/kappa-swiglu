@@ -1516,7 +1516,7 @@ class Qwen3MLP(nn.Module):
         self.act_fn = SiLUActivation()
         self.kappa_input = getattr(config, 'kappa_input', 'router_probs')
         self.disable_kappa_bias = bool(getattr(config, 'disable_kappa_bias', False))
-        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.0))
+        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.25))
         self.kappa_input_constant = getattr(config, 'kappa_input_constant', None)
         self.register_buffer(
             'kappa_slope_max_scale',
@@ -1719,7 +1719,7 @@ class Qwen3MLPExperts(nn.Module):
         self.use_normbalanceloss = getattr(config, 'swiglu_norm_reg', None) == 'normbalanceloss'
         self.kappa_input = getattr(config, 'kappa_input', 'router_probs')
         self.disable_kappa_bias = bool(getattr(config, 'disable_kappa_bias', False))
-        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.0))
+        self.kappa_dropout = float(getattr(config, 'kappa_dropout', 0.25))
         self.register_buffer(
             'kappa_slope_max_scale',
             torch.tensor(float(getattr(config, 'moe_kappa_slope_max_scale', 3.0))),
